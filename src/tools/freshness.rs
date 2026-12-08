@@ -11,7 +11,6 @@ use std::sync::Arc;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::domain::anchors::content_hash;
 use crate::domain::completeness::uncovered;
 use crate::domain::entities::{
     AnchorVerification, Claim, Disposition, EvidenceAnchor, Freshness, FreshnessManifest,
@@ -27,7 +26,7 @@ use crate::tools::verify_evidence::{resolve_head, verify_anchor, HeadRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyMode {
-    Cached,
+    /// Verify every anchor against the working tree and report.
     Fresh,
     Skip,
     Strict,
@@ -39,12 +38,8 @@ impl VerifyMode {
             Some("fresh") => VerifyMode::Fresh,
             Some("skip") | Some("none") | Some("off") => VerifyMode::Skip,
             Some("strict") => VerifyMode::Strict,
-            _ => VerifyMode::Cached,
+            _ => VerifyMode::Fresh,
         }
-    }
-
-    fn always_reverify(self) -> bool {
-        matches!(self, VerifyMode::Fresh | VerifyMode::Strict)
     }
 }
 
@@ -57,15 +52,15 @@ pub struct AnchorState {
     pub verification: AnchorVerification,
 }
 
-/// Fetch claims + anchors for `claim_ids` and resolve every anchor's verification
-/// against the working tree, honouring `mode`.
+/// Fetch claims + anchors for `claim_ids` and verify every anchor against the
+/// working tree. Stored verifications are a history of what was observed, never
+/// a cache: the tree changes without HEAD moving.
 pub async fn resolve_claim_states(
     store: &Arc<SqliteStore>,
     repo_id: Uuid,
     repo_path: &Path,
     head: &HeadRef,
     claim_ids: &[Uuid],
-    mode: VerifyMode,
     now: &str,
 ) -> Result<Vec<(Claim, Vec<AnchorState>)>, Error> {
     let claims = store.claims_by_ids(claim_ids).await?;
@@ -80,31 +75,19 @@ pub async fn resolve_claim_states(
     for claim in claims {
         let mut states = Vec::new();
         for anchor in by_claim.remove(&claim.id.to_string()).unwrap_or_default() {
-            let cached = if mode.always_reverify() {
-                None
-            } else {
-                store
-                    .latest_verification(anchor.id, &head.repo_commit)
-                    .await?
-            };
-            let verification = match cached {
-                Some(v) => v,
-                None => {
-                    let v = verify_anchor(store, repo_id, repo_path, head, &anchor, now).await;
-                    // don't re-append an identical latest row
-                    let dup = store
-                        .latest_verification(anchor.id, &head.repo_commit)
-                        .await?
-                        .map(|prev| {
-                            prev.freshness == v.freshness && prev.edit_class == v.edit_class
-                        })
-                        .unwrap_or(false);
-                    if !dup {
-                        store.insert_anchor_verification(&v).await?;
-                    }
-                    v
-                }
-            };
+            let verification = verify_anchor(store, repo_id, repo_path, head, &anchor, now).await;
+            // Append only when the observation differs from the last one.
+            let seen = store
+                .latest_verification(anchor.id)
+                .await?
+                .is_some_and(|prev| {
+                    prev.repo_commit == verification.repo_commit
+                        && prev.freshness == verification.freshness
+                        && prev.edit_class == verification.edit_class
+                });
+            if !seen {
+                store.insert_anchor_verification(&verification).await?;
+            }
             states.push(AnchorState { anchor, verification });
         }
         out.push((claim, states));
@@ -144,8 +127,6 @@ pub async fn build_manifest(
     store: &Arc<SqliteStore>,
     repo_id: Uuid,
     repo_path: &Path,
-    tool: &str,
-    view_hash: &str,
     claim_ids: &[Uuid],
     mode: VerifyMode,
 ) -> Result<Option<FreshnessManifest>, Error> {
@@ -154,10 +135,7 @@ pub async fn build_manifest(
     }
     let now = Utc::now().to_rfc3339();
     let head = resolve_head(repo_path);
-    let states = resolve_claim_states(
-        store, repo_id, repo_path, &head, claim_ids, mode, &now,
-    )
-    .await?;
+    let states = resolve_claim_states(store, repo_id, repo_path, &head, claim_ids, &now).await?;
 
     let mut by_disposition: BTreeMap<String, usize> =
         BTreeMap::from([("unaffected".into(), 0), ("affected".into(), 0), ("unprovable".into(), 0)]);
@@ -231,19 +209,6 @@ pub async fn build_manifest(
         warnings,
     };
 
-    if let Ok(payload) = serde_json::to_string(&manifest) {
-        let _ = store
-            .store_freshness_manifest(
-                repo_id,
-                tool,
-                view_hash,
-                &head.repo_commit,
-                &now,
-                &payload,
-            )
-            .await;
-    }
-
     Ok(Some(manifest))
 }
 
@@ -254,8 +219,6 @@ pub async fn attach_manifest(
     store: &Arc<SqliteStore>,
     repo_id: Uuid,
     repo_path: &Path,
-    tool: &str,
-    view_key: &str,
     response: &mut crate::domain::entities::ArchResponse,
     mode: VerifyMode,
 ) -> Result<(), Error> {
@@ -278,14 +241,13 @@ pub async fn attach_manifest(
         store,
         repo_id,
         repo_path,
-        tool,
-        &view_hash(tool, view_key),
         &claim_ids,
         mode,
     )
     .await?;
 
-    if let Some(m) = manifest {
+    if let Some(mut m) = manifest {
+        condense(&mut m);
         if mode == VerifyMode::Strict {
             if let Some(obligation) = rebuild_obligation(&m, repo_path) {
                 response.answer = Some(format!("refused: {}", obligation.reason));
@@ -295,6 +257,26 @@ pub async fn attach_manifest(
         response.freshness = Some(m);
     }
     Ok(())
+}
+
+/// A manifest riding along with an answer: claim texts are snipped and only a
+/// few of the claims with uncovered citations are listed. `verify_claims`
+/// returns the whole manifest.
+pub(crate) fn condense(manifest: &mut FreshnessManifest) {
+    const SHOWN: usize = 3;
+    let incomplete = manifest.incomplete_claims.len();
+    if incomplete > SHOWN {
+        manifest.incomplete_claims.truncate(SHOWN);
+        manifest.warnings.push(format!(
+            "{incomplete} claims cite sources they have no anchor for; {SHOWN} shown, verify_claims lists all"
+        ));
+    }
+    for claim in &mut manifest.incomplete_claims {
+        claim.text = crate::tools::architecture_query::snippet(&claim.text, 100);
+    }
+    for claim in &mut manifest.stale_claims {
+        claim.text = crate::tools::architecture_query::snippet(&claim.text, 160);
+    }
 }
 
 /// Build a strict-mode rebuild obligation from a manifest, or `None` if every
@@ -313,18 +295,15 @@ pub fn rebuild_obligation(
         .iter()
         .flat_map(|c| c.anchors.iter().map(|a| a.identity.source_kind.as_str()))
         .collect();
-    if kinds.iter().any(|k| *k == "adr") {
+    if kinds.contains(&"adr") {
         commands.push(format!(
             "sync_adrs_from_git {{ \"repo_path\": \"{repo}\", \"adr_glob\": \"docs/adr/*.md\" }}"
         ));
     }
     if kinds.iter().any(|k| *k == "source_file" || *k == "symbol") {
-        commands.push(format!(
-            "sync_incremental {{ \"repo_path\": \"{repo}\", \"since\": \"{}\" }}",
-            manifest.repo_commit
-        ));
+        commands.push(format!("sync_incremental {{ \"repo_path\": \"{repo}\" }}"));
     }
-    if kinds.iter().any(|k| *k == "commit") {
+    if kinds.contains(&"commit") {
         commands.push(format!(
             "sync_commits_from_git {{ \"repo_path\": \"{repo}\" }}"
         ));
@@ -363,6 +342,7 @@ pub fn lane_capabilities(lane: &str) -> Vec<String> {
         "embedding" => &["semantic_query"],
         "community" => &["architecture_communities"],
         "route" => &["route_lookup"],
+        "build" => &["build_topology", "change_impact"],
         _ => &[],
     };
     caps.iter().map(|s| s.to_string()).collect()
@@ -405,6 +385,24 @@ pub fn head_commit(repo_path: &Path) -> Option<String> {
     } else {
         Some(h.repo_commit)
     }
+}
+
+/// Symbol lane status while file versions are ahead of the derived graph.
+pub const INDEXING: &str = "indexing";
+
+/// Says that the call graph is being rebuilt, or that a run never finished.
+pub async fn graph_behind_warning(
+    store: &Arc<SqliteStore>,
+    repo_id: Uuid,
+) -> Result<Option<String>, Error> {
+    let behind = store
+        .index_lanes(repo_id)
+        .await?
+        .iter()
+        .any(|l| l.lane == "symbol" && l.status == INDEXING);
+    Ok(behind.then(|| {
+        "symbol ingest is running or did not finish: calls and imports of changed files may be missing; ask again after it, or run sync_incremental".to_string()
+    }))
 }
 
 /// Record an index lane's freshness against the current HEAD. Best-effort:
@@ -521,20 +519,15 @@ pub async fn timestamp_staleness_warnings(
     Ok(warnings)
 }
 
-/// `git rev-list --count <commit>..HEAD`. `None` when git is unavailable.
+/// Commits reachable from HEAD but not from `commit` (`rev-list commit..HEAD`).
+/// `None` when the repository or the commit cannot be read.
 pub fn lag_commits(repo_path: &Path, commit: &str) -> Option<u32> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_path)
-        .arg("rev-list")
-        .arg("--count")
-        .arg(format!("{commit}..HEAD"))
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+    let repo = git2::Repository::discover(repo_path).ok()?;
+    let from = repo.revparse_single(commit).ok()?.peel_to_commit().ok()?.id();
+    let mut walk = repo.revwalk().ok()?;
+    walk.push_head().ok()?;
+    walk.hide(from).ok()?;
+    u32::try_from(walk.filter_map(Result::ok).count()).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -574,7 +567,3 @@ fn git_head_timestamp_secs(repo_path: &Path) -> Option<i64> {
     Some(commit.time().seconds())
 }
 
-/// sha256 hex helper for view-hash computation by callers.
-pub fn view_hash(tool: &str, canonical_args: &str) -> String {
-    content_hash(&format!("{tool}\u{1f}{canonical_args}"))
-}

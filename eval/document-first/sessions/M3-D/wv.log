@@ -1,0 +1,3 @@
+{"tool": "query", "args": ["{\"query\":\"sync_bazel_capture abseil-cpp bazel capture\"}"], "ms": 10, "bytes": 3235}
+{"tool": "query", "args": ["{\"query\":\"bazel query flags cquery jsonproto keep_going partial capture maintainer machine windows\"}"], "ms": 12, "bytes": 5366}
+{"tool": "query", "args": ["{\"query\":\"bazel capture instructions maintainer windows path cquery platform flags\"}"], "ms": 10, "bytes": 6110}

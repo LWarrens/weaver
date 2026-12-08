@@ -30,7 +30,7 @@ tagged with when it was true, when weaver learned it, and how confident it is.
 ![Code (what exists), Git (what changed), and ADRs (why it was decided) feed weaver's bitemporal SQLite store, which tags every fact with when it was true, when it was learned, and how confident it is, and returns an answer plus its evidence and a freshness verdict checked against your working tree](docs/diagrams/three-truths.png)
 
 **An agent about to change your code.** Before it edits `orders/handler.rs`,
-`inspect_change_against_decisions` checks the change against active constraints and - by
+`inspect_change_against_decisions` lists the constraints that bear on the change, says why, and - by
 default - refuses to answer from evidence that has drifted, handing back the exact stale
 anchors and the sync command to refresh them.
 
@@ -61,8 +61,7 @@ A query returns the answer *and* what backs it:
   ],
   "warnings": [],
   "conflicts": [],
-  "temporal_context": { "valid_at": null, "ingested_at": "2026-05-03T00:00:00Z" },
-  "confidence": 0.91
+  "temporal_context": { "valid_at": null, "ingested_at": "2026-05-03T00:00:00Z" }
 }
 ```
 
@@ -103,7 +102,7 @@ find_decisions_for_code { "repo_path": "/path/to/your/repo",
                           "target": { "file": "src/orders/handler.rs" } }
 ```
 
-The SQLite file is created on first run. Embeddings and LLM fact-extraction are optional (see
+The SQLite file is created on first run. Embeddings are optional (see
 [Configuration](#configuration)); without them, `query` runs keyword + graph retrieval and
 episodes are stored without extraction.
 
@@ -112,41 +111,56 @@ episodes are stored without extraction.
 - **SQLite is the source of truth.** Not the graph, not the vector index - those are derived
   query surfaces. One writer, WAL, every row bitemporal.
 - **ADRs are evidence, not memory.** weaver reads `docs/adr/*.md` as human-facing evidence for
-  accepted decisions; the decisions live in the database with supersession edges, so
+  accepted decisions; the decisions live in the database with a supersession relation, so
   `accepted` and `superseded` never collapse into one flat field.
-- **Bitemporal.** `valid_from` / `valid_to` (true in the architecture) are tracked separately
-  from `ingested_at` (when weaver learned it). History is closed, never overwritten.
+- **Bitemporal.** `valid_from` / `valid_to` (when weaver believed it) are tracked separately
+  from `source_time` (when the source artifact was written). History is closed, never
+  overwritten.
 - **Claims + anchors.** Decisions and constraints decompose into individually verifiable
   claims, each pinned to a content-hashed span of an ADR section, a commit, or a symbol.
-- **Retrieval is three retrievers.** `query` fuses keyword (FTS), semantic (embeddings), and
-  graph (BFS over typed temporal edges) with Reciprocal Rank Fusion.
+- **Retrieval is three retrievers.** `query` merges keyword (BM25) and semantic (embeddings)
+  ranks with Reciprocal Rank Fusion; decisions only graph expansion reached follow, named as
+  related rather than matching.
 - **Nothing is auto-promoted.** Inferred links carry confidence scores and stay candidates.
-  Discussion is never silently upgraded to an accepted decision. LLM mistakes are `retract`-able
-  with an audit trail.
-
-![query fans a text query out to three retrievers - keyword over SQLite FTS, semantic over embeddings, and graph BFS over typed temporal edges - and Reciprocal Rank Fusion merges their results into one ranked answer carrying decisions, constraints, evidence, and confidence, with the full retrieval provenance available via explain_answer](docs/diagrams/retrieval-fusion.png)
+  Discussion is never silently upgraded to an accepted decision. A wrong record is `retract`-able
+  with an audit trail (retraction and its correction note are one transaction).
 
 ## Tools
 
-38 MCP tools, all returning strict JSON. Full request/response contracts:
+37 MCP tools, all returning strict JSON, in two sets. Full request/response contracts:
 **[docs/TOOLS.md](docs/TOOLS.md)**.
 
-| Group | Tools |
+**The agent surface** (the default: stdio `--surface agent`, daemon `/mcp`) is seven tools for ordinary
+engineering work, none of which has to be called before another:
+
+| Intention | Tool |
 |---|---|
-| **Ingest** | `sync_adrs_from_git`, `ingest_symbols` (+ `_status`, `cancel_ingest`), `sync_commits_from_git`, `sync_prs_from_git`, `sync_incremental`, `record_decision_episode`, `embed_all` |
-| **Ask** | `query`, `find_decisions_for_code`, `get_architecture`, `focused_file_brief`, `trace_call_path`, `impact_of`, `explain_answer` |
-| **Verify** | `inspect_change_against_decisions`, `verify_claims`, `verify_index_integrity`, `find_stale_decisions`, `check_consistency`, `index_status`, `validate_adr` |
-| **History** | `trace_symbol_history`, `adr_lineage`, `diff_architecture` |
-| **Author** | `generate_adr_draft`, `generate_adr_patch`, `synthesize_adr_leads` (+ `_status`) |
-| **Curate** | `propose_links`, `retract`, `dedup_decisions`, `find_orphaned_code`, `list_repos`, `delete_repo` |
-| **Schema / ops** | `get_graph_schema`, `get_graph_snapshot`, `reload_daemon` |
+| Ask what is known | `query` (decisions, constraints, and recorded observations by topic) |
+| Know what applies to code | `find_decisions_for_code`, `focused_file_brief` |
+| Check a change | `inspect_change_against_decisions` |
+| Remember, correct | `record_observation` (plain text), `retract` |
+| Keep the index current | `sync_incremental` |
+
+**The full surface** (`--surface full`, daemon `/admin/mcp`) adds data acquisition (`sync_adrs_from_git`,
+`ingest_symbols`, `sync_commits_from_git`, `sync_prs_from_git`, `sync_build_graph`, `sync_bazel_capture`,
+`embed_all`, `job_status`, `cancel_job`), specialised investigation (`trace_call_path`, `impact_of`,
+`trace_symbol_history`, `adr_lineage`, `diff_architecture`, `get_architecture`, `find_stale_decisions`,
+`check_consistency`, `decision_coverage`, `propose_links`, `verify_claims`), ADR authoring
+(`generate_adr_draft`, `validate_adr`, `generate_adr_patch`) and administration (`list_repos`,
+`index_status`, `delete_repo`, `get_graph_schema`, `get_graph_snapshot`, `verify_index_integrity`,
+`reload_daemon`). People, scripts and the manager client use it.
 
 ## The manager client
 
 `manager-client/` is a browser UI (Svelte + Vite) that connects straight to the daemon's
 Streamable HTTP endpoint. It renders the knowledge graph as a 3D force-directed view -
-decisions, files, symbols, commits, constraints, and observed-pattern leads, colored by kind
+decisions, files, symbols, commits, and constraints, colored by kind
 and edge type - and exposes every tool as a form with results inline.
+
+<!-- media: replace with a real screenshot / clip once captured -->
+<!-- ![weaver manager client - 3D knowledge graph view](docs/media/manager-client.png) -->
+
+_Screenshot to come._
 
 ```bash
 ./start.ps1          # daemon (debug) + Vite dev server on :5173, from an external terminal
@@ -209,16 +223,12 @@ embedding_provider: lmstudio      # lmstudio | ollama | openai
 embedding_url: http://localhost:1234
 embedding_model: text-embedding-3-small
 
-llm_provider: lmstudio            # ollama | openai | mock
-llm_url: http://localhost:1234
-llm_model: bonsai-1.7b
-
 projects:
   - path: .
     pattern: src/**/*.rs
 ```
 
-On Windows, weaver is not a service - the daemon calls a `localhost` embedding/LLM provider
+On Windows, weaver is not a service - the daemon calls a `localhost` embedding provider
 that lives in your interactive session. Use the logon-start scheduled task instead:
 
 ```powershell
@@ -228,21 +238,20 @@ cargo build --release
 
 ## Configuration
 
-Both AI integrations are optional and degrade gracefully when unset.
+The embedding integration is optional and degrades gracefully when unset. Weaver calls no language model: the agent that uses it does the interpreting.
 
 | Variable | Purpose |
 |---|---|
 | `WEAVER_EMBEDDING_PROVIDER` | `lmstudio` / `ollama` / `openai` - powers semantic search in `query` |
 | `WEAVER_EMBEDDING_URL`, `WEAVER_EMBEDDING_MODEL` | provider endpoint and model |
-| `WEAVER_LLM_PROVIDER` | `ollama` / `openai` / `mock` - powers episode fact extraction and lead synthesis |
-| `WEAVER_LLM_MODEL`, `WEAVER_OLLAMA_URL` | provider model and endpoint |
-| `OPENAI_API_KEY` | required for the `openai` provider |
+| `OPENAI_API_KEY` | required for the `openai` embedding provider |
 | `WEAVER_GITHUB_TOKEN` | optional - enriches `sync_prs_from_git` with PR bodies and reviews (falls back to `GITHUB_TOKEN`) |
 | `WEAVER_GITHUB_API_BASE` | GitHub Enterprise API base (default `https://api.github.com`) |
 | `WEAVER_DB`, `WEAVER_BIND`, `WEAVER_INDEX_REPO` | daemon startup without flags |
+| `WEAVER_SURFACE` | tools a stdio server offers: `agent` (default) or `full` |
 
-With no embedding provider, `query` falls back to keyword + graph retrieval. With no LLM
-provider, episodes are still recorded - only fact/relationship extraction is skipped.
+With no embedding provider, `query` falls back to keyword + graph retrieval. Recording an
+observation needs no provider of any kind. Old `llm_*` keys in a config file are accepted and ignored.
 
 ## Connecting an MCP client
 
@@ -254,8 +263,9 @@ provider, episodes are still recorded - only fact/relationship extraction is ski
 { "mcpServers": { "weaver": { "url": "http://127.0.0.1:8444/mcp" } } }
 ```
 
-Stdio remains available for clients that cannot attach to Streamable HTTP; it is not the
-preferred long-running workflow.
+`/mcp` offers the seven-tool agent surface. The manager client and scripts use
+`http://127.0.0.1:8444/admin/mcp` (every tool). Stdio remains available for clients that cannot
+attach to Streamable HTTP; it is not the preferred long-running workflow.
 
 ## Scope & non-goals
 
@@ -273,7 +283,7 @@ preferred long-running workflow.
 - act as a chatbot or an autonomous architect - it returns structured evidence, not opinions
 - treat vector similarity as truth
 - silently promote discussion to an accepted decision, or invent links without a confidence score
-- collapse ADR status into a flat field without supersession edges
+- collapse ADR status into a flat field without a supersession relation
 - modify your repository
 
 **Rough edges / WIP:**
@@ -297,7 +307,6 @@ preferred long-running workflow.
   path-segment fallback; it flags matches that came from a fallback and suggests near-miss names
   when nothing resolves. It does not use embeddings, so unrelated wordings of the same concept
   do not match.
-- LLM fact-extraction quality tracks whatever model you point it at.
 
 ## Prior work
 
@@ -313,7 +322,7 @@ anything they did not.
   Deng, Zhao. [*CodeNib: A Multi-View Data System for Serving Repository Context to Coding
   Agents*](https://arxiv.org/abs/2607.25431) (arXiv 2607.25431). weaver adopts per-view
   manifests, lag measured in commits, edit classification, content-addressed reuse, and an
-  offline output-equality oracle (see [the design doc](docs/DESIGN-claims-and-freshness.md)).
+  offline output-equality oracle ([ADR 0009](docs/adr/0009-offline-integrity-oracle.md)).
 - **Codebase-Memory** - Vogel, Meyer-Eschenbach, Kohler, Grünewald, Balzer.
   [*Codebase-Memory: Tree-Sitter-Based Knowledge Graphs for LLM Code Exploration via
   MCP*](https://arxiv.org/abs/2603.27277) (arXiv 2603.27277). Informed by, not adapted from:

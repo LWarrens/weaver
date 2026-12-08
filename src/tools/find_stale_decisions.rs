@@ -80,7 +80,7 @@ pub async fn run(
         (now - chrono::Duration::days(180)).to_rfc3339()
     });
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     // Collect signals per decision into a map
     use std::collections::HashMap;
@@ -134,7 +134,7 @@ pub async fn run(
         let signal = StalenessSignal {
             kind: "no_recent_activity".to_string(),
             detail: format!(
-                "no commits linked to this decision since {} — may have drifted from implementation",
+                "no commit has been linked to this decision since {}; a gap in activity, not evidence about whether the code complies",
                 since
             ),
             confidence: 0.45,
@@ -171,6 +171,22 @@ pub async fn run(
     // freshness.md). Relocated-only drift is "affected" (0.6); drift that
     // could not be relocated is "unprovable" (0.8).
     // ------------------------------------------------------------------
+    // Verify now: the tree may have changed since anything last looked.
+    let open: Vec<uuid::Uuid> = store
+        .list_all_decisions(repo.id, None)
+        .await?
+        .iter()
+        .filter_map(|d| uuid::Uuid::parse_str(&d.id).ok())
+        .collect();
+    let claim_ids = store.claim_ids_for_decisions(&open).await?;
+    crate::tools::freshness::build_manifest(
+        store,
+        repo.id,
+        &repo_path,
+        &claim_ids,
+        crate::tools::freshness::VerifyMode::Fresh,
+    )
+    .await?;
     for (decision_id, adr_id, title, valid_from, stale_n, unreloc_n) in
         store.drifted_evidence_decisions(repo.id).await?
     {

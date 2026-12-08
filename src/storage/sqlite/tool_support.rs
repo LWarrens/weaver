@@ -10,192 +10,159 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-    DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+    DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
 };
 use crate::error::Error;
 
+use super::decisions::{close_constraint_on, close_decision_on};
 use super::*;
+
+/// The audit note a retraction records alongside what it closes.
+pub struct RetractionNote<'a> {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub content: &'a str,
+}
 
 impl SqliteStore {
     // -----------------------------------------------------------------------
     // Retraction
     // -----------------------------------------------------------------------
 
-    /// Soft-delete a decision and cascade to its active constraints.
-    /// Returns `(decisions_closed, constraints_closed)`.
-    pub async fn retract_decision(
+    /// Retract a decision, constraint or episode as of `valid_to`, and record its correction note
+    /// if there is one, in one transaction: a retraction whose note cannot be written changes
+    /// nothing, so the caller can repeat it. Returns `(decisions_closed, constraints_closed,
+    /// other_rows_closed)`; an episode's other rows are the episode itself, a stored lead, and the
+    /// facts and corroborations it produced.
+    pub async fn retract(
         &self,
-        id: Uuid,
-        valid_to: &str,
-    ) -> Result<(i64, i64), Error> {
-        let id_str = id.to_string();
-
-        let d = sqlx::query(
-            "UPDATE decisions SET valid_to = ? WHERE id = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(&id_str)
-        .execute(&self.pool)
-        .await?
-        .rows_affected() as i64;
-
-        let c = sqlx::query(
-            "UPDATE constraints SET valid_to = ? WHERE decision_id = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(&id_str)
-        .execute(&self.pool)
-        .await?
-        .rows_affected() as i64;
-
-        self.close_claims_for_decision_subtree(&id_str, valid_to).await?;
-
-        Ok((d, c))
-    }
-
-    /// Soft-delete a single constraint. Returns the number of rows closed (0 or 1).
-    pub async fn retract_constraint(&self, id: Uuid, valid_to: &str) -> Result<i64, Error> {
-        let c = sqlx::query(
-            "UPDATE constraints SET valid_to = ? WHERE id = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(id.to_string())
-        .execute(&self.pool)
-        .await?
-        .rows_affected() as i64;
-
-        self.close_claims_for_subject("constraint", id, valid_to).await?;
-
-        Ok(c)
-    }
-
-    /// Close every open claim (decision + its constraints) under a decision id.
-    async fn close_claims_for_decision_subtree(
-        &self,
-        decision_id: &str,
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            r#"UPDATE claims SET valid_to = ?
-               WHERE valid_to IS NULL AND (
-                 (subject_type = 'decision' AND subject_id = ?)
-                 OR (subject_type = 'constraint' AND subject_id IN
-                     (SELECT id FROM constraints WHERE decision_id = ?))
-               )"#,
-        )
-        .bind(valid_to)
-        .bind(decision_id)
-        .bind(decision_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Soft-delete all active decisions and their constraints derived from an episode.
-    /// Returns `(decisions_closed, constraints_closed)`.
-    pub async fn retract_episode_facts(
-        &self,
-        episode_id: Uuid,
-        valid_to: &str,
-    ) -> Result<(i64, i64), Error> {
-        let episode_id_str = episode_id.to_string();
-
-        let d = sqlx::query(
-            "UPDATE decisions SET valid_to = ? WHERE episode_id = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(&episode_id_str)
-        .execute(&self.pool)
-        .await?
-        .rows_affected() as i64;
-
-        // Cascade to constraints whose decision was just closed.
-        let c = sqlx::query(
-            r#"UPDATE constraints SET valid_to = ?
-               WHERE decision_id IN (
-                   SELECT id FROM decisions WHERE episode_id = ?
-               )
-               AND valid_to IS NULL"#,
-        )
-        .bind(valid_to)
-        .bind(&episode_id_str)
-        .execute(&self.pool)
-        .await?
-        .rows_affected() as i64;
-
-        // Close claims for every decision (and its constraints) from this episode.
-        sqlx::query(
-            r#"UPDATE claims SET valid_to = ?
-               WHERE valid_to IS NULL AND (
-                 (subject_type = 'decision' AND subject_id IN
-                    (SELECT id FROM decisions WHERE episode_id = ?))
-                 OR (subject_type = 'constraint' AND subject_id IN
-                    (SELECT id FROM constraints WHERE decision_id IN
-                       (SELECT id FROM decisions WHERE episode_id = ?)))
-               )"#,
-        )
-        .bind(valid_to)
-        .bind(&episode_id_str)
-        .bind(&episode_id_str)
-        .execute(&self.pool)
-        .await?;
-
-        Ok((d, c))
-    }
-
-    /// Insert a retraction-correction episode as an audit note.
-    pub async fn insert_retraction_episode(
-        &self,
-        id: Uuid,
-        content: &str,
-        retracted_id: &str,
         entity_type: &str,
-        now: &str,
-    ) -> Result<(), Error> {
-        let source = format!("retraction:{entity_type}:{retracted_id}");
-        sqlx::query(
-            r#"INSERT INTO episodes
-               (id, source, source_uri, content, occurred_at, ingested_at, confidence, evidence_refs)
-               VALUES (?, ?, NULL, ?, ?, ?, 1.0, '[]')"#,
-        )
-        .bind(id.to_string())
-        .bind(&source)
-        .bind(content)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
+        id: Uuid,
+        valid_to: &str,
+        note: Option<&RetractionNote<'_>>,
+    ) -> Result<(i64, i64, u64), Error> {
+        let mut tx = self.begin_write().await?;
+        let (mut d, mut c, mut other) = (0, 0, 0u64);
+        match entity_type {
+            "decision" => {
+                (d, c) = close_decision_on(&mut tx, &id.to_string(), valid_to).await?;
+            }
+            "constraint" => c = close_constraint_on(&mut tx, &id.to_string(), valid_to).await?,
+            "episode" => {
+                let ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM decisions WHERE episode_id = ? AND valid_to IS NULL",
+                )
+                .bind(id.to_string())
+                .fetch_all(&mut *tx)
+                .await?;
+                other += sqlx::query(
+                    "UPDATE claims SET valid_to = ?1
+                     WHERE valid_to IS NULL AND subject_type = 'adr_lead' AND subject_id = ?2",
+                )
+                .bind(valid_to)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                other += sqlx::query(
+                    "UPDATE temporal_edges SET valid_to = ?1
+                     WHERE valid_to IS NULL AND (
+                         (edge_type = 'supports' AND source_id = ?2)
+                         OR (source_type = 'fact_subject' AND instr(evidence_refs, ?2) > 0))",
+                )
+                .bind(valid_to)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                // The observation itself ends too: its content is no longer offered as current.
+                other += sqlx::query(
+                    "UPDATE episodes SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
+                )
+                .bind(valid_to)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                for decision in ids {
+                    let (dd, cc) = close_decision_on(&mut tx, &decision, valid_to).await?;
+                    d += dd;
+                    c += cc;
+                }
+            }
+            other => {
+                return Err(Error::InvalidInput {
+                    field: "entity_type",
+                    reason: format!("unknown entity type '{other}'"),
+                })
+            }
+        }
+        if let Some(n) = note {
+            sqlx::query(
+                r#"INSERT INTO episodes
+                   (id, repo_id, source, source_uri, content, occurred_at, ingested_at, confidence, evidence_refs)
+                   VALUES (?, ?, ?, NULL, ?, ?, ?, 1.0, '[]')"#,
+            )
+            .bind(n.id.to_string())
+            .bind(n.repo_id.to_string())
+            .bind(format!("retraction:{entity_type}:{id}"))
+            .bind(n.content)
+            .bind(valid_to)
+            .bind(valid_to)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok((d, c, other))
+    }
 
-        Ok(())
+    /// Whether the decision, constraint or episode `id` belongs to the repository.
+    pub async fn entity_in_repo(
+        &self,
+        repo_id: Uuid,
+        entity_type: &str,
+        id: Uuid,
+    ) -> Result<bool, Error> {
+        const OF_DECISION: &str = "SELECT COALESCE(a.repo_id, e.repo_id) FROM decisions d
+             LEFT JOIN adr_documents a ON a.id = d.adr_id
+             LEFT JOIN episodes e ON e.id = d.episode_id";
+        let owner = match entity_type {
+            "decision" => format!("{OF_DECISION} WHERE d.id = ?"),
+            "constraint" => format!(
+                "{OF_DECISION} JOIN constraints c ON c.decision_id = d.id WHERE c.id = ?"
+            ),
+            "episode" => "SELECT repo_id FROM episodes WHERE id = ?".to_string(),
+            other => {
+                return Err(Error::InvalidInput {
+                    field: "entity_type",
+                    reason: format!("unknown entity type '{other}'"),
+                })
+            }
+        };
+        let owner: Option<Option<String>> = sqlx::query_scalar(&owner)
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(owner.flatten() == Some(repo_id.to_string()))
+    }
+
+    /// A retractable thing in words: a decision's title (or its first words) so a note about its
+    /// retraction can be found by what the decision was about.
+    pub async fn decision_label(&self, id: &str) -> Result<Option<String>, Error> {
+        let row: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT title, text FROM decisions WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(title, text)| {
+            let label = title.filter(|t| !t.trim().is_empty()).unwrap_or(text);
+            label.chars().take(200).collect()
+        }))
     }
 
     // -----------------------------------------------------------------------
     // propose_links helpers
     // -----------------------------------------------------------------------
-
-    /// Look up an ADR document by its canonical ADR ID string (e.g. "ADR-0042").
-    pub async fn find_adr_document_by_adr_id(
-        &self,
-        repo_id: Uuid,
-        adr_id: &str,
-    ) -> Result<Option<crate::domain::entities::AdrDocument>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT id, repo_id, adr_id, title, status, date, context, decision,
-                      consequences, supersedes, superseded_by, file_mentions,
-                      service_mentions, module_mentions, source_uri,
-                      effective_from, effective_to, valid_from, valid_to,
-                      ingested_at, source_time, confidence
-               FROM adr_documents
-               WHERE repo_id = ? AND adr_id = ? AND valid_to IS NULL
-               LIMIT 1"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(adr_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.first().map(|r| row_to_adr(r)).transpose()
-    }
 
     /// Return the primary decision linked to an adr_document row, along with its raw embedding blob.
     pub async fn find_decision_for_adr(
@@ -248,36 +215,19 @@ impl SqliteStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|r| {
-            let summary = crate::domain::entities::DecisionSummary {
-                id: r.get("id"),
-                adr_id: r.get("adr_id"),
-                episode_id: r.get("episode_id"),
-                title: r.get("title"),
-                status: r.get("status"),
-                text: r.get("text"),
-                valid_from: r.get("valid_from"),
-                valid_to: r.get("valid_to"),
-                confidence: r.get("confidence"),
-            };
-            let emb: Option<Vec<u8>> = r.get("embedding");
-            (summary, emb)
-        }))
+        let mut found = row.map(|r| (decision_summary(&r), r.get::<Option<Vec<u8>>, _>("embedding")));
+        self.mark_superseded(repo_id, None, None, found.iter_mut().map(|d| &mut d.0))
+            .await?;
+        Ok(found)
     }
 
-    /// Return file paths explicitly mentioned by the code links of a decision.
-    pub async fn file_mentions_for_decision(
-        &self,
-        repo_id: Uuid,
-        decision_id: &str,
-    ) -> Result<Vec<String>, Error> {
+    /// File paths of a decision's open code links.
+    pub async fn file_mentions_for_decision(&self, decision_id: &str) -> Result<Vec<String>, Error> {
         let rows = sqlx::query(
-            r#"SELECT DISTINCT dcl.file_path
-               FROM decision_code_links dcl
-               WHERE dcl.decision_id = ? AND dcl.repo_id = ?"#,
+            r#"SELECT DISTINCT file_path FROM decision_code_links
+               WHERE decision_id = ? AND valid_to IS NULL"#,
         )
         .bind(decision_id)
-        .bind(repo_id.to_string())
         .fetch_all(&self.pool)
         .await?;
 
@@ -457,11 +407,10 @@ impl SqliteStore {
                WHERE (a.repo_id = ? OR e.repo_id = ?)
                  AND d.valid_to IS NULL
                  AND dcl.valid_to IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM symbols s WHERE s.file_id = f.id)
                  AND EXISTS (
-                     SELECT 1 FROM symbols s WHERE s.file_id = f.id AND s.valid_to IS NOT NULL
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM symbols s WHERE s.file_id = f.id AND s.valid_to IS NULL
+                     SELECT 1 FROM symbols s JOIN files pf ON pf.id = s.file_id
+                     WHERE pf.repo_id = f.repo_id AND pf.path = f.path AND pf.id != f.id
                  )"#,
         )
         .bind(repo_id.to_string())
@@ -539,7 +488,6 @@ impl SqliteStore {
                  AND d.valid_to IS NULL
                  AND a.valid_to IS NULL
                  AND a.status = 'accepted'
-                 AND a.superseded_by IS NULL
                  AND d.valid_from < ?"#,
         )
         .bind(repo_id.to_string())
@@ -547,9 +495,13 @@ impl SqliteStore {
         .fetch_all(&self.pool)
         .await?;
 
+        let superseded = self.supersessions(repo_id, None, None).await?;
         Ok(rows
             .iter()
             .map(|r| (r.get("id"), r.get("adr_id"), r.get("title"), r.get("valid_from")))
+            .filter(|(_, adr_id, _, _): &(String, String, String, String)| {
+                !superseded.contains_key(adr_id)
+            })
             .collect())
     }
 
@@ -557,41 +509,39 @@ impl SqliteStore {
     // trace_symbol_history helpers
     // -----------------------------------------------------------------------
 
-    /// Return all ingested symbol spans whose name matches `symbol_name`.
-    pub async fn trace_symbol_spans(
+    /// Commits that added or removed a symbol named `symbol_name`, with commit
+    /// time within `[from, to]`, oldest first.
+    pub async fn symbol_changes(
         &self,
         repo_id: Uuid,
         symbol_name: &str,
         from: &str,
         to: &str,
-    ) -> Result<Vec<crate::storage::sqlite::SymbolSpan>, Error> {
+    ) -> Result<Vec<crate::storage::sqlite::SymbolChange>, Error> {
         let rows = sqlx::query(
-            r#"SELECT s.id, s.name, s.kind, f.path AS file_path,
-                      s.valid_from, s.valid_to
-               FROM symbols s
-               JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ?
-                 AND s.name = ?
-                 AND s.valid_from <= ?
-                 AND (s.valid_to IS NULL OR s.valid_to >= ?)
-               ORDER BY s.valid_from"#,
+            r#"SELECT c.id AS commit_id, c.sha, c.message, c.source_time,
+                      sc.file_path, sc.kind, sc.change
+               FROM commit_symbol_changes sc JOIN commits c ON c.id = sc.commit_id
+               WHERE c.repo_id = ? AND sc.name = ?
+                 AND c.source_time >= ? AND c.source_time <= ?
+               ORDER BY c.source_time, sc.change"#,
         )
         .bind(repo_id.to_string())
         .bind(symbol_name)
-        .bind(to)
         .bind(from)
+        .bind(to)
         .fetch_all(&self.pool)
         .await?;
-
         Ok(rows
             .iter()
-            .map(|r| SymbolSpan {
-                id: r.get("id"),
-                name: r.get("name"),
-                kind: r.get("kind"),
+            .map(|r| crate::storage::sqlite::SymbolChange {
+                commit_id: r.get("commit_id"),
+                sha: r.get("sha"),
+                message: r.get("message"),
+                source_time: r.get("source_time"),
                 file_path: r.get("file_path"),
-                valid_from: r.get("valid_from"),
-                valid_to: r.get("valid_to"),
+                kind: r.get("kind"),
+                change: r.get("change"),
             })
             .collect())
     }
@@ -620,7 +570,7 @@ impl SqliteStore {
                WHERE (a.repo_id = ? OR e.repo_id = ?)
                  AND dcl.file_path IN ({})
                  AND d.valid_from <= ?
-                 AND (d.valid_to IS NULL OR d.valid_to >= ?)
+                 AND (d.valid_to IS NULL OR d.valid_to > ?)
                ORDER BY d.valid_from"#,
             placeholders
         );
@@ -665,7 +615,7 @@ impl SqliteStore {
                FROM constraints
                WHERE decision_id IN ({})
                  AND valid_from <= ?
-                 AND (valid_to IS NULL OR valid_to >= ?)
+                 AND (valid_to IS NULL OR valid_to > ?)
                ORDER BY valid_from"#,
             placeholders
         );
@@ -816,6 +766,24 @@ impl SqliteStore {
         Ok(rows.iter().map(|r| (r.get("name"), r.get("kind"), r.get("line"))).collect())
     }
 
+    pub async fn symbol_ids_in_file(
+        &self,
+        repo_id: Uuid,
+        file_path: &str,
+        valid_at: &str,
+    ) -> Result<Vec<String>, Error> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id
+               WHERE f.repo_id = ?1 AND f.path = ?2
+                 AND s.valid_from <= ?3 AND (s.valid_to IS NULL OR s.valid_to > ?3)"#,
+        )
+        .bind(repo_id.to_string())
+        .bind(file_path)
+        .bind(valid_at)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Fetch cross-file callers: symbols in other files that call INTO this file.
     /// Returns (from_file, from_symbol_name) pairs ordered by confidence.
     pub async fn fetch_file_callers_brief(
@@ -827,7 +795,7 @@ impl SqliteStore {
     ) -> Result<Vec<(String, String)>, Error> {
         let rows = sqlx::query(
             r#"SELECT DISTINCT s_from.name AS from_name, f_from.path AS from_file
-               FROM symbol_edges se
+               FROM resolved_symbol_edges se
                JOIN symbols s_to   ON s_to.id   = se.to_id
                JOIN files   f_to   ON f_to.id   = s_to.file_id
                JOIN symbols s_from ON s_from.id = se.from_id
@@ -863,7 +831,7 @@ impl SqliteStore {
     ) -> Result<Vec<(String, String)>, Error> {
         let rows = sqlx::query(
             r#"SELECT DISTINCT s_to.name AS to_name, f_to.path AS to_file
-               FROM symbol_edges se
+               FROM resolved_symbol_edges se
                JOIN symbols s_from ON s_from.id = se.from_id
                JOIN files   f_from ON f_from.id = s_from.file_id
                JOIN symbols s_to   ON s_to.id   = se.to_id

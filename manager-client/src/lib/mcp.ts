@@ -342,3 +342,32 @@ export function extractToolPayload(result: unknown): unknown {
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
+
+/** A background job's state, as job-starting tools and `job_status` report it. */
+export interface JobView {
+  job_id: string;
+  kind?: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  cancel_requested?: boolean;
+  progress?: string;
+  result?: unknown;
+  error?: string;
+}
+
+/** Parse a tool result as a job view, or null when it is not one. */
+export function jobView(raw: unknown): JobView | null {
+  const p = extractToolPayload(raw);
+  return isRecord(p) && typeof p.job_id === 'string' && typeof p.status === 'string'
+    ? (p as unknown as JobView)
+    : null;
+}
+
+/** One line describing a job for status displays. */
+export function jobMessage(job: JobView): string {
+  if (job.status === 'failed') return `failed: ${job.error ?? 'unknown error'}`;
+  if (job.status === 'running') {
+    const base = job.progress ?? `job ${job.job_id.slice(0, 8)}… running`;
+    return job.cancel_requested ? `${base} (cancelling)` : base;
+  }
+  return job.status;
+}

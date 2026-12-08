@@ -1,0 +1,3 @@
+# Task: apply a correction to Weaver's memory
+
+A previous session recorded what it learned about this project in Weaver (`bash @SCRATCH@/eval/mem/wvD.sh <tool> '<json arguments>'`; `--tools` lists the tools; guide: `@SCRATCH@/eval/mem/SKILL.md` (`query` also searches episode text and returns `passages` first in its response); repository `@SCRATCH@/eval/mem/snap-D`). The maintainer has since sent the correction in `@SCRATCH@/eval/mem/correction.md`. Update what Weaver holds so that it is correct after the correction, keeping what the correction does not touch, and keeping it honest about what changed and when (the date is 2026-12-06). Use Weaver's tools only; change no repository file. Reply in at most four sentences, naming anything you could not do cleanly.

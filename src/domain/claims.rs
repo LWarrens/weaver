@@ -80,6 +80,7 @@ fn claim(
 }
 
 /// One `decision` claim for a decision record.
+#[allow(clippy::too_many_arguments)] // one argument per stored column
 pub fn decision_claim(
     repo_id: Uuid,
     decision_id: Uuid,
@@ -106,6 +107,7 @@ pub fn decision_claim(
 }
 
 /// One `constraint` claim for a constraint record, polarity auto-detected.
+#[allow(clippy::too_many_arguments)] // one argument per stored column
 pub fn constraint_claim(
     repo_id: Uuid,
     constraint_id: Uuid,
@@ -127,30 +129,6 @@ pub fn constraint_claim(
         read_set,
         now,
         source_time,
-        confidence,
-    )
-}
-
-/// One `observation` claim for an observed ADR lead.
-pub fn observation_claim(
-    repo_id: Uuid,
-    lead_subject_id: Uuid,
-    text: &str,
-    read_set: Vec<AnchorIdentity>,
-    now: &str,
-    confidence: f64,
-) -> Claim {
-    claim(
-        repo_id,
-        ClaimKind::Observation,
-        "adr_lead",
-        lead_subject_id,
-        text,
-        None,
-        EvidenceGrade::Partial,
-        read_set,
-        now,
-        None,
         confidence,
     )
 }

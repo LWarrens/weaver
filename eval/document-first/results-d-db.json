@@ -1,0 +1,90 @@
+{
+ "label": "document-first author (4 episodes)",
+ "rows": [
+  {
+   "item": "N1 qualify never exclude",
+   "decision_hit": true,
+   "passage_hit": true,
+   "bytes": 4083,
+   "passages": 2,
+   "passage_bytes": 1689
+  },
+  {
+   "item": "N2 why absence is not evidence",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4987,
+   "passages": 3,
+   "passage_bytes": 2273
+  },
+  {
+   "item": "N3a rejected: exclusion where safe",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4602,
+   "passages": 1,
+   "passage_bytes": 584
+  },
+  {
+   "item": "N3b rejected: manifest epoch",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 2606,
+   "passages": 1,
+   "passage_bytes": 584
+  },
+  {
+   "item": "N3c rejected: generic provider",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 3669,
+   "passages": 1,
+   "passage_bytes": 584
+  },
+  {
+   "item": "N4 observations kept as made",
+   "decision_hit": true,
+   "passage_hit": false,
+   "bytes": 3643,
+   "passages": 2,
+   "passage_bytes": 1362
+  },
+  {
+   "item": "N5 bazel capture invariants",
+   "decision_hit": true,
+   "passage_hit": false,
+   "bytes": 4171,
+   "passages": 2,
+   "passage_bytes": 1467
+  },
+  {
+   "item": "N6 no earlier topology",
+   "decision_hit": true,
+   "passage_hit": true,
+   "bytes": 2787,
+   "passages": 1,
+   "passage_bytes": 778
+  },
+  {
+   "item": "N7 maintainer preferences",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 2456,
+   "passages": 1,
+   "passage_bytes": 425
+  },
+  {
+   "item": "N8 sandbox bazel caveat",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4051,
+   "passages": 1,
+   "passage_bytes": 689
+  }
+ ],
+ "found_by_decisions": 4,
+ "found_by_passages": 8,
+ "found_by_either": 10,
+ "of": 10,
+ "mean_bytes": 3705
+}

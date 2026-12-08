@@ -17,7 +17,8 @@ use crate::domain::entities::{
 use crate::domain::{anchors, claims};
 use crate::embeddings::{pack_f32, provider_from_env};
 use crate::error::Error;
-use crate::storage::sqlite::TemporalEdge;
+use crate::storage::sqlite::AdrVersion;
+use crate::tools::sync_commits::{link_git_source, GitSource};
 use crate::storage::SqliteStore;
 
 // ---------------------------------------------------------------------------
@@ -43,6 +44,7 @@ const MAX_WARNINGS: usize = 20;
 pub struct SyncAdrsResult {
     pub synced: usize,
     pub unchanged: usize,
+    /// ADRs closed because their source file no longer exists.
     pub closed: usize,
     /// First `MAX_WARNINGS` warning strings. Check `warnings_total` for the full count.
     pub warnings: Vec<String>,
@@ -96,6 +98,7 @@ pub async fn run(
     let repo = store
         .upsert_repository(repo_path_str, repo_name.as_deref())
         .await?;
+    let _writer = store.lock_repository(repo.id).await?;
 
     // --- Collect matching files ---------------------------------------------
     let pattern = repo_path.join(&params.adr_glob);
@@ -110,10 +113,7 @@ pub async fn run(
             field: "adr_glob",
             reason: format!("invalid glob pattern: {}", e),
         })?
-        .filter_map(|entry| match entry {
-            Ok(p) => Some(p),
-            Err(_) => None,
-        })
+        .filter_map(|entry| entry.ok())
         .filter(|p| p.is_file())
         .collect();
 
@@ -197,6 +197,7 @@ pub async fn run(
         };
 
         // Check if the parsed query-facing fields are unchanged.
+        let mut replaces = None;
         if let Some(existing) = store.find_current_adr(repo.id, &rel).await? {
             let existing_constraints = store.find_constraint_facts_for_adr(existing.id).await?;
 
@@ -204,11 +205,7 @@ pub async fn run(
                 unchanged += 1;
                 continue;
             }
-
-            // Content changed: close the old record
-            store.close_adr(existing.id, &now).await?;
-            // Also close related decisions/constraints
-            store.close_decisions_for_adr(existing.id, &now).await?;
+            replaces = Some(existing.id);
         }
 
         let effective_from = adr_effective_from(&parsed, &repo_path, &rel, &now, &mut warnings);
@@ -242,7 +239,15 @@ pub async fn run(
             confidence: 1.0,
         };
 
-        store.insert_adr(&doc).await?;
+        let mut version = AdrVersion {
+            replaces,
+            document: doc,
+            decision: None,
+            constraints: Vec::new(),
+            claims: Vec::new(),
+            code_links: Vec::new(),
+            mentions: Vec::new(),
+        };
 
         // Insert one Decision record from the decision section text
         if let Some(decision_text) = &parsed.decision {
@@ -261,7 +266,6 @@ pub async fn run(
                 evidence_refs: vec![],
             };
             let decision_id = decision.id;
-            store.insert_decision(&decision).await?;
 
             // Claim + anchor: the decision assertion, cited to the ADR "Decision"
             // section. Deterministic parse → evidence grade `proven`. read_set is
@@ -287,9 +291,7 @@ pub async fn run(
                 Some(effective_from.clone()),
                 1.0,
             );
-            store.insert_claim(&decision_claim).await?;
-            store
-                .insert_evidence_anchor(&anchors::build_anchor(
+            let anchor = anchors::build_anchor(
                     repo.id,
                     decision_claim.id,
                     AnchorIdentity {
@@ -305,34 +307,8 @@ pub async fn run(
                     None,
                     &now,
                     Some(effective_from.clone()),
-                ))
-                .await?;
-
-            // defines edge: AdrDocument → Decision
-            let defines_edge = TemporalEdge {
-                id: Uuid::new_v4(),
-                edge_type: "defines".to_string(),
-                source_id: doc_id.to_string(),
-                source_type: "adr_document".to_string(),
-                target_id: decision_id.to_string(),
-                target_type: "decision".to_string(),
-                valid_from: now.clone(),
-                valid_to: None,
-                ingested_at: now.clone(),
-                confidence: 1.0,
-                evidence_refs: vec![],
-            };
-            store.insert_temporal_edge(&defines_edge).await?;
-
-            // Embed the decision text if a provider is configured
-            if let Some(provider) = embedding_provider.as_ref() {
-                if let Ok(vec) = provider.embed(decision_text).await {
-                    if !vec.is_empty() {
-                        let blob = pack_f32(&vec);
-                        let _ = store.update_decision_embedding(decision_id, &blob).await;
-                    }
-                }
-            }
+                );
+            version.claims.push((decision_claim, anchor));
 
             // Insert extracted constraints
             for ec in &parsed.constraints {
@@ -349,7 +325,7 @@ pub async fn run(
                     evidence_refs: vec![],
                 };
                 let constraint_id = constraint.id;
-                store.insert_constraint(&constraint).await?;
+                version.constraints.push(constraint);
 
                 // Claim + anchor: the obligation sentence, cited to the ADR
                 // section it was extracted from. Polarity auto-detected.
@@ -372,9 +348,7 @@ pub async fn run(
                     Some(effective_from.clone()),
                     ec.confidence,
                 );
-                store.insert_claim(&constraint_claim).await?;
-                store
-                    .insert_evidence_anchor(&anchors::build_anchor(
+                let anchor = anchors::build_anchor(
                         repo.id,
                         constraint_claim.id,
                         AnchorIdentity {
@@ -388,36 +362,8 @@ pub async fn run(
                         None,
                         &now,
                         Some(effective_from.clone()),
-                    ))
-                    .await?;
-
-                // imposes edge: Decision → Constraint
-                let imposes_edge = TemporalEdge {
-                    id: Uuid::new_v4(),
-                    edge_type: "imposes".to_string(),
-                    source_id: decision_id.to_string(),
-                    source_type: "decision".to_string(),
-                    target_id: constraint_id.to_string(),
-                    target_type: "constraint".to_string(),
-                    valid_from: now.clone(),
-                    valid_to: None,
-                    ingested_at: now.clone(),
-                    confidence: 1.0,
-                    evidence_refs: vec![],
-                };
-                store.insert_temporal_edge(&imposes_edge).await?;
-
-                // Embed the constraint text if a provider is configured
-                if let Some(provider) = embedding_provider.as_ref() {
-                    if let Ok(vec) = provider.embed(&ec.text).await {
-                        if !vec.is_empty() {
-                            let blob = pack_f32(&vec);
-                            let _ = store
-                                .update_constraint_embedding(constraint_id, &blob)
-                                .await;
-                        }
-                    }
-                }
+                    );
+                version.claims.push((constraint_claim, anchor));
             }
 
             // Insert decision ↔ file links from ADR text mentions
@@ -426,7 +372,6 @@ pub async fn run(
                     id: Uuid::new_v4(),
                     decision_id,
                     file_path: file_path.clone(),
-                    symbol: None,
                     link_type: LinkType::Mentions,
                     link_source: LinkSource::AdrText,
                     confidence: 0.9,
@@ -435,41 +380,70 @@ pub async fn run(
                     ingested_at: now.clone(),
                     evidence_refs: vec![],
                 };
-                store.insert_decision_code_link(&link).await?;
+                version.code_links.push(link);
             }
 
-            // Resolve and link entities (services, modules) mentioned in this ADR
-            for (entity_name, entity_type) in parsed
+            version.mentions = parsed
                 .service_mentions
                 .iter()
-                .map(|n| (n, "service"))
-                .chain(parsed.module_mentions.iter().map(|n| (n, "module")))
-            {
-                let entity = store
-                    .upsert_entity_node(repo.id, entity_name, Some(entity_type), 0.8, &now)
-                    .await?;
-                let edge = TemporalEdge {
-                    id: Uuid::new_v4(),
-                    edge_type: "mentions".to_string(),
-                    source_id: decision_id.to_string(),
-                    source_type: "decision".to_string(),
-                    target_id: entity.id.to_string(),
-                    target_type: "entity".to_string(),
-                    valid_from: now.clone(),
-                    valid_to: None,
-                    ingested_at: now.clone(),
-                    confidence: 0.85,
-                    evidence_refs: vec![doc_id],
-                };
-                store.insert_temporal_edge(&edge).await?;
+                .map(|n| (n.clone(), "service"))
+                .chain(parsed.module_mentions.iter().map(|n| (n.clone(), "module")))
+                .collect();
+            version.decision = Some(decision);
+        }
+
+        store.write_adr_version(&version, &now).await?;
+
+        // Embeddings are derived and best-effort: `embed_all` fills any gap.
+        if let (Some(provider), Some(decision)) = (embedding_provider.as_ref(), &version.decision) {
+            if let Ok(vec) = provider.embed(&decision.text).await {
+                if !vec.is_empty() {
+                    let _ = store
+                        .update_decision_embedding(decision.id, &pack_f32(&vec))
+                        .await;
+                }
             }
         }
 
         synced += 1;
     }
 
-    // Detect supersession edges across all current ADRs in this repo
-    let closed = resolve_supersession_edges(store, repo.id, &now).await?;
+    // An ADR whose file no longer exists is no longer believed: close it and
+    // everything its decisions carry. Supersession never closes an ADR — it is
+    // a relation stated by the documents, derived on read.
+    let mut closed = 0usize;
+    for adr in store.list_current_adrs(repo.id).await? {
+        if !repo_path.join(&adr.source_uri).is_file() {
+            store.retire_adr(adr.id, &now).await?;
+            closed += 1;
+        }
+    }
+
+    // ADR decisions carry the links the one linking rule derives from stored
+    // commits and pull requests. Applied to all of them, not only new versions:
+    // it is idempotent, and so repairs a run that stopped before linking.
+    let adr_decisions: Vec<_> = store
+        .list_all_decisions(repo.id, None)
+        .await?
+        .into_iter()
+        .filter(|d| d.episode_id.is_none())
+        .collect();
+    for (id, message) in store.list_commits(repo.id).await? {
+        let source = GitSource {
+            ref_type: "commit",
+            ref_id: &id,
+            text: message.as_deref().unwrap_or(""),
+        };
+        link_git_source(store, &source, &adr_decisions, &now).await?;
+    }
+    for (id, text) in store.list_pull_requests(repo.id).await? {
+        let source = GitSource {
+            ref_type: "pr",
+            ref_id: &id,
+            text: &text,
+        };
+        link_git_source(store, &source, &adr_decisions, &now).await?;
+    }
 
     crate::tools::freshness::record_lane(store, repo.id, &repo_path, "adr", "ok").await;
 
@@ -511,44 +485,6 @@ fn parsed_adr_matches_existing(
         && existing.service_mentions == parsed.service_mentions
         && existing.module_mentions == parsed.module_mentions
         && existing_constraints == parsed_constraints.as_slice()
-}
-
-// ---------------------------------------------------------------------------
-// Supersession resolution
-// ---------------------------------------------------------------------------
-
-/// For every current ADR that declares supersedes/superseded_by, create the
-/// corresponding edge and close the superseded ADR's valid_to.
-async fn resolve_supersession_edges(
-    store: &Arc<SqliteStore>,
-    repo_id: Uuid,
-    now: &str,
-) -> Result<usize, Error> {
-    let adrs = store.list_current_adrs(repo_id).await?;
-    let mut closed = 0usize;
-
-    for adr in &adrs {
-        for superseded_adr_id in &adr.supersedes {
-            if let Some(old) = store.find_adr_by_adr_id(repo_id, superseded_adr_id).await? {
-                store
-                    .upsert_supersession_edge(
-                        adr.id,
-                        old.id,
-                        adr.effective_from.as_deref().unwrap_or(&adr.valid_from),
-                        now,
-                    )
-                    .await?;
-
-                // Close the superseded ADR if it doesn't already have a valid_to
-                if old.valid_to.is_none() {
-                    store.close_adr(old.id, now).await?;
-                    closed += 1;
-                }
-            }
-        }
-    }
-
-    Ok(closed)
 }
 
 /// Read `.archignore` from the repository root as a gitignore-syntax matcher
@@ -598,28 +534,28 @@ fn normalize_date(value: &str) -> Option<String> {
         .map(|dt| dt.and_utc().to_rfc3339())
 }
 
+/// Author date of the oldest commit reachable from HEAD that touched `rel`.
 fn git_author_date(repo_path: &std::path::Path, rel: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_path)
-        .arg("log")
-        .arg("--format=%aI")
-        .arg("--")
-        .arg(rel)
-        .output()
-        .ok()?;
+    let repo = git2::Repository::discover(repo_path).ok()?;
+    let workdir = dunce::canonicalize(repo.workdir()?).ok()?;
+    let path = repo_path.strip_prefix(&workdir).ok()?.join(rel);
+    let blob = |c: &git2::Commit| Some(c.tree().ok()?.get_path(&path).ok()?.id());
 
-    if !output.status.success() {
-        return None;
-    }
+    let mut walk = repo.revwalk().ok()?;
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME).ok()?;
+    walk.push_head().ok()?;
+    let oldest = walk
+        .filter_map(|oid| repo.find_commit(oid.ok()?).ok())
+        .filter(|c| match (blob(c), c.parent_count()) {
+            (here, 0) => here.is_some(),
+            (here, _) => c.parents().all(|p| blob(&p) != here),
+        })
+        .last()?;
 
-    String::from_utf8(output.stdout)
-        .ok()?
-        .lines()
-        .last()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
+    let when = oldest.author().when();
+    let offset = chrono::FixedOffset::east_opt(when.offset_minutes() * 60)?;
+    let date = chrono::DateTime::from_timestamp(when.seconds(), 0)?;
+    Some(date.with_timezone(&offset).to_rfc3339())
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +565,6 @@ fn git_author_date(repo_path: &std::path::Path, rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::entities::TemporalMode;
     use crate::tools::find_decisions::{FindDecisionsForCodeParams, Target};
 
     /// Spin up an in-memory SQLite store with migrations applied.
@@ -742,7 +677,7 @@ the repository interface. All queries must use parameterized statements.
         // subject is the constraint id, not the decision id — fetch via the
         // constraint rows instead.
         let constraints = store
-            .find_constraints_for_decisions(&[decisions[0].id.clone()])
+            .find_constraints_for_decisions(&[decisions[0].id.clone()], None)
             .await
             .expect("constraints");
         assert!(!constraints.is_empty());
@@ -809,7 +744,7 @@ the repository interface. All queries must use parameterized statements.
         assert_eq!(initial_decisions.len(), 1);
         let initial_decision = initial_decisions[0].clone();
         let initial_constraints = store
-            .find_constraints_for_decisions(std::slice::from_ref(&initial_decision.id))
+            .find_constraints_for_decisions(std::slice::from_ref(&initial_decision.id), None)
             .await
             .expect("initial constraints");
         assert!(
@@ -847,7 +782,10 @@ the repository interface. All queries must use parameterized statements.
         );
 
         let historical_constraints = store
-            .find_constraints_for_decisions(std::slice::from_ref(&initial_decision.id))
+            .find_constraints_for_decisions(
+                std::slice::from_ref(&initial_decision.id),
+                Some(&initial_decision.valid_from),
+            )
             .await
             .expect("historical constraints");
         assert_eq!(historical_constraints.len(), initial_constraints.len());
@@ -971,9 +909,11 @@ the repository interface. All queries must use parameterized statements.
                     symbol: None,
                     module: None,
                     service: None,
+                    package: None,
+                    with_dependencies: false,
                 },
-                valid_at: None,
-                temporal_mode: Default::default(),
+                known_at: None,
+                effective_at: None,
                 include_full_text: false,
                 verify: None,
             },
@@ -1026,9 +966,11 @@ We will use bitemporal history for `src/history.rs`.
                     symbol: None,
                     module: None,
                     service: None,
+                    package: None,
+                    with_dependencies: false,
                 },
-                valid_at: Some("2024-06-01T00:00:00Z".to_string()),
-                temporal_mode: Default::default(),
+                known_at: None,
+                effective_at: Some("2024-06-01T00:00:00Z".to_string()),
                 include_full_text: false,
                 verify: None,
             },
@@ -1048,9 +990,11 @@ We will use bitemporal history for `src/history.rs`.
                     symbol: None,
                     module: None,
                     service: None,
+                    package: None,
+                    with_dependencies: false,
                 },
-                valid_at: Some("2024-06-01T00:00:00Z".to_string()),
-                temporal_mode: TemporalMode::Ingestion,
+                known_at: Some("2024-06-01T00:00:00Z".to_string()),
+                effective_at: None,
                 include_full_text: false,
                 verify: None,
             },
@@ -1118,9 +1062,11 @@ We will use bitemporal history for `src/history.rs`.
                     symbol: Some("query_all".to_string()),
                     module: None,
                     service: None,
+                    package: None,
+                    with_dependencies: false,
                 },
-                valid_at: None,
-                temporal_mode: Default::default(),
+                known_at: None,
+                effective_at: None,
                 include_full_text: false,
                 verify: None,
             },

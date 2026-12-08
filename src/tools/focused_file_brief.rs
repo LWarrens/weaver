@@ -6,9 +6,11 @@ use chrono::Utc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::entities::TemporalMode;
+use crate::tools::trace_call_path::TraceDirection;
+use crate::tools::UnresolvedReport;
 use crate::error::Error;
 use crate::storage::SqliteStore;
+use crate::tools::ambiguity_warning;
 
 // ---------------------------------------------------------------------------
 // Input
@@ -45,10 +47,16 @@ pub struct FileBriefResult {
     pub callers: Vec<CrossRef>,
     /// Files (and their symbols) that this file calls OUT to.
     pub callees: Vec<CrossRef>,
+    /// Cross-file or unattributable relationships of this file's symbols that
+    /// `callers` and `callees` leave out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<UnresolvedReport>,
     /// Architectural decisions that govern this file.
     pub decisions: Vec<DecisionBrief>,
     /// Most recent commits that touched this file.
     pub recent_commits: Vec<CommitBrief>,
+    /// Files most often committed together with this one (at least twice).
+    pub changed_with: Vec<CoChange>,
     pub warnings: Vec<String>,
 }
 
@@ -73,6 +81,12 @@ pub struct DecisionBrief {
     pub adr_id: String,
     pub title: String,
     pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CoChange {
+    pub file: String,
+    pub commits: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,10 +130,10 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
     let mut warnings: Vec<String> = vec![];
 
-    if let Some(w) = crate::tools::freshness::stale_index_warning(&store, repo.id, &repo_path).await {
+    if let Some(w) = crate::tools::freshness::stale_index_warning(store, repo.id, &repo_path).await {
         warnings.push(w);
     }
 
@@ -140,7 +154,11 @@ pub async fn run(
             .replace('\\', "/")
     } else {
         let sym_name = params.symbol.as_deref().unwrap();
-        match store.find_symbol_ref_by_name(repo.id, sym_name, valid_at).await? {
+        let named = store.symbols_named(repo.id, sym_name, Some(valid_at)).await?;
+        if named.len() > 1 {
+            warnings.push(ambiguity_warning(sym_name, &named));
+        }
+        match named.into_iter().next() {
             Some(s) => s.file,
             None => {
                 return Ok(FileBriefResult {
@@ -148,8 +166,10 @@ pub async fn run(
                     exports: vec![],
                     callers: vec![],
                     callees: vec![],
+                    unresolved: None,
                     decisions: vec![],
                     recent_commits: vec![],
+                    changed_with: vec![],
                     warnings: vec![format!(
                         "symbol '{}' not found; run ingest_symbols first",
                         sym_name
@@ -160,12 +180,18 @@ pub async fn run(
     };
 
     // Fetch all data in parallel via separate queries.
-    let (sym_rows, caller_rows, callee_rows, decision_rows, commit_rows) = tokio::try_join!(
+    let (sym_rows, caller_rows, callee_rows, decision_rows, commit_rows, cochanged) = tokio::try_join!(
         store.fetch_file_symbols_brief(repo.id, &file_rel, valid_at),
         store.fetch_file_callers_brief(repo.id, &file_rel, valid_at, 30),
         store.fetch_file_callees_brief(repo.id, &file_rel, valid_at, 30),
-        store.find_decisions_for_file(repo.id, &file_rel, Some(valid_at), TemporalMode::Event),
+        store.find_decisions_for_file(
+            repo.id,
+            &file_rel,
+            params.valid_at.as_deref(),
+            Some(valid_at),
+        ),
         store.fetch_recent_commits_for_file(repo.id, &file_rel, 5),
+        store.fetch_cochanged_files(repo.id, &file_rel, 5),
     )?;
 
     if sym_rows.is_empty() {
@@ -187,6 +213,16 @@ pub async fn run(
             line,
         })
         .collect();
+
+    warnings.extend(crate::tools::freshness::graph_behind_warning(store, repo.id).await?);
+    let own = store.symbol_ids_in_file(repo.id, &file_rel, valid_at).await?;
+    let mut unsettled = store
+        .unsettled_relations(repo.id, &own, &TraceDirection::Both, valid_at)
+        .await?;
+    unsettled.retain(|u| {
+        u.targets.is_empty() || u.callers.iter().chain(&u.targets).any(|s| s.file != file_rel)
+    });
+    let unresolved = UnresolvedReport::of(unsettled);
 
     let callers = group_by_file(caller_rows);
     let callees = group_by_file(callee_rows);
@@ -219,8 +255,13 @@ pub async fn run(
         exports,
         callers,
         callees,
+        unresolved,
         decisions,
         recent_commits,
+        changed_with: cochanged
+            .into_iter()
+            .map(|(file, commits)| CoChange { file, commits })
+            .collect(),
         warnings,
     })
 }

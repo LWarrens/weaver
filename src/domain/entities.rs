@@ -18,6 +18,7 @@ pub enum AdrStatus {
 }
 
 impl AdrStatus {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
             "proposed" => AdrStatus::Proposed,
@@ -89,6 +90,32 @@ pub struct AdrDocument {
     pub ingested_at: String,
     pub source_time: Option<String>,
     pub confidence: f64,
+}
+
+/// Supersession is a fact stated by ADR documents themselves: either the newer
+/// ADR says it supersedes the older one, or the older one says it is superseded
+/// by the newer. Returns de-duplicated `(newer, older)` ADR-id pairs stated by
+/// `adrs`, with references canonicalised to stored ADR ids.
+pub fn supersession_pairs(adrs: &[AdrDocument]) -> Vec<(String, String)> {
+    use crate::domain::adr_parser::canonical_adr_id;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut push = |newer: String, older: String| {
+        if newer != older && !pairs.contains(&(newer.clone(), older.clone())) {
+            pairs.push((newer, older));
+        }
+    };
+    for adr in adrs {
+        for older in &adr.supersedes {
+            if let Some(older) = canonical_adr_id(older) {
+                push(adr.adr_id.clone(), older);
+            }
+        }
+        if let Some(newer) = adr.superseded_by.as_deref().and_then(canonical_adr_id) {
+            push(newer, adr.adr_id.clone());
+        }
+    }
+    pairs.sort();
+    pairs
 }
 
 // ---------------------------------------------------------------------------
@@ -177,7 +204,6 @@ pub struct DecisionCodeLink {
     pub decision_id: Uuid,
     /// File path relative to repository root
     pub file_path: String,
-    pub symbol: Option<String>,
     pub link_type: LinkType,
     pub link_source: LinkSource,
     pub confidence: f64,
@@ -195,15 +221,18 @@ pub struct DecisionCodeLink {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchResponse {
     pub answer: Option<String>,
+    /// Passages of recorded observations (episode content) that match the query. They are
+    /// what was said, with where and when; none is a decision or a constraint.
+    /// Declared right after `answer` so a client that cuts a long response keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passages: Vec<EpisodePassage>,
     pub entities: Vec<serde_json::Value>,
     pub decisions: Vec<DecisionSummary>,
     pub constraints: Vec<ConstraintSummary>,
     pub evidence: Vec<serde_json::Value>,
-    pub facts_extracted: usize,
     pub warnings: Vec<String>,
     pub conflicts: Vec<serde_json::Value>,
     pub temporal_context: TemporalContext,
-    pub confidence: f64,
     /// Per-view freshness of the evidence backing the decisions above.
     /// `None` when `verify: skip` or the tool returned no decisions.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -212,6 +241,71 @@ pub struct ArchResponse {
     /// claim on the path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<RebuildObligation>,
+    /// How the decisions were retrieved. Present only when `explain` was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retrieval: Option<RetrievalTrace>,
+}
+
+/// A part of an episode's content that matches a query, quoted as recorded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodePassage {
+    pub episode_id: String,
+    pub source: String,
+    pub source_uri: Option<String>,
+    pub occurred_at: String,
+    /// When Weaver recorded it (belief time).
+    pub ingested_at: String,
+    /// The Markdown heading the passage sits under, if any.
+    pub heading: Option<String>,
+    /// 1-based inclusive line range within the episode content.
+    pub start_line: usize,
+    pub end_line: usize,
+    /// The passage, verbatim (at most 1,200 characters).
+    pub text: String,
+    pub score: f64,
+    /// Decisions recorded from this episode that were retracted, and corrections recorded for
+    /// them: the passage may state something that no longer stands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retractions: Vec<PassageRetraction>,
+}
+
+/// A decision of the passage's episode that was closed, with the correction note if one was recorded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PassageRetraction {
+    pub decision_id: String,
+    pub title: String,
+    pub closed_at: String,
+    /// Episode holding the correction text recorded with the retraction, if any.
+    pub correction_episode_id: Option<String>,
+}
+
+/// Provenance of one `query` retrieval run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalTrace {
+    /// Keyword terms extracted from the query.
+    pub terms: Vec<String>,
+    /// Decisions the graph retriever expanded from.
+    pub graph_seeds: Vec<String>,
+    /// Candidates in fused order; the first `top_k` are the returned decisions.
+    pub candidates: Vec<RetrievalCandidate>,
+    /// Number of distinct candidates before `candidates` was bounded.
+    pub candidates_total: usize,
+}
+
+/// One decision's standing in each retriever. Ranks are 1-based; `None` means
+/// that retriever did not surface it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalCandidate {
+    pub decision_id: String,
+    pub adr_id: String,
+    pub title: String,
+    /// Reciprocal Rank Fusion score.
+    pub score: f64,
+    pub keyword_rank: Option<usize>,
+    pub semantic_rank: Option<usize>,
+    pub graph_rank: Option<usize>,
+    /// Query terms found in the title or full text.
+    pub matched_terms: Vec<String>,
 }
 
 impl ArchResponse {
@@ -222,16 +316,16 @@ impl ArchResponse {
             decisions: vec![],
             constraints: vec![],
             evidence: vec![],
-            facts_extracted: 0,
             warnings: vec![],
             conflicts: vec![],
             temporal_context: TemporalContext {
                 valid_at: None,
                 ingested_at: None,
             },
-            confidence: 0.0,
             freshness: None,
             refused: None,
+            retrieval: None,
+            passages: vec![],
         }
     }
 }
@@ -242,11 +336,24 @@ pub struct DecisionSummary {
     pub adr_id: String,
     pub episode_id: Option<String>,
     pub title: String,
+    /// The ADR's stated status, or `superseded` when a document states it is.
     pub status: String,
+    /// ADRs that supersede this decision's ADR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_by: Vec<String>,
     pub text: String,
     pub valid_from: String,
     pub valid_to: Option<String>,
     pub confidence: f64,
+}
+
+impl DecisionSummary {
+    /// Superseded, deprecated and rejected decisions are history, not guidance.
+    pub fn is_current_guidance(&self) -> bool {
+        !["superseded", "deprecated", "rejected"]
+            .iter()
+            .any(|s| self.status.eq_ignore_ascii_case(s))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,19 +368,6 @@ pub struct ConstraintSummary {
 pub struct TemporalContext {
     pub valid_at: Option<String>,
     pub ingested_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TemporalMode {
-    Event,
-    Ingestion,
-}
-
-impl Default for TemporalMode {
-    fn default() -> Self {
-        TemporalMode::Event
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +394,7 @@ impl ClaimKind {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "constraint" => ClaimKind::Constraint,
@@ -329,6 +424,7 @@ impl EvidenceGrade {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "proven" => EvidenceGrade::Proven,
@@ -354,6 +450,7 @@ impl Polarity {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "must" => Some(Polarity::Must),
@@ -369,8 +466,6 @@ impl Polarity {
 pub enum AnchorSource {
     Adr,
     Episode,
-    Commit,
-    Pr,
     SourceFile,
     Symbol,
 }
@@ -380,19 +475,16 @@ impl AnchorSource {
         match self {
             AnchorSource::Adr => "adr",
             AnchorSource::Episode => "episode",
-            AnchorSource::Commit => "commit",
-            AnchorSource::Pr => "pr",
             AnchorSource::SourceFile => "source_file",
             AnchorSource::Symbol => "symbol",
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "adr" => AnchorSource::Adr,
             "episode" => AnchorSource::Episode,
-            "commit" => AnchorSource::Commit,
-            "pr" => AnchorSource::Pr,
             "symbol" => AnchorSource::Symbol,
             _ => AnchorSource::SourceFile,
         }
@@ -415,10 +507,12 @@ impl Freshness {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
-            "stale" => Freshness::Stale,
-            _ => Freshness::Fresh,
+            "fresh" => Freshness::Fresh,
+            // An unreadable stored value must not vouch for anything.
+            _ => Freshness::Stale,
         }
     }
 }
@@ -443,12 +537,14 @@ impl EditClass {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "shifted" => EditClass::Shifted,
             "affected" => EditClass::Affected,
             "deleted" => EditClass::Deleted,
-            _ => EditClass::Unchanged,
+            "unchanged" => EditClass::Unchanged,
+            _ => EditClass::Affected,
         }
     }
 }

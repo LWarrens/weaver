@@ -1,0 +1,5 @@
+{"step":"author-D (document-first allowed; passages searchable)","tokens":60742,"tool_uses":7,"ms":41066,"episodes":4,"note":"agent still recorded 4 decisions with constraints for N1,N4,N5,N6 and text-only episodes for N3+N2, N7, N8"}
+{"step":"maintenance-D (apply C1)","tokens":59017,"tool_uses":7,"ms":27394,"note":"recorded a new dated episode; could not edit or supersede the N8 episode (no tool); reader of N8 alone sees old wording"}
+{"session":"M1-D","tokens":63427,"tool_uses":13,"ms":50278}
+{"session":"M2-D","tokens":55915,"tool_uses":8,"ms":34297}
+{"session":"M3-D","tokens":56647,"tool_uses":8,"ms":29175}

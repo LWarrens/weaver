@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -7,15 +8,14 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::adapters::registry::{
     extract_edges_for_extension, extract_symbols_for_extension, has_extractor_for_extension,
 };
 use crate::domain::entities::ArchResponse;
-use crate::embeddings::{pack_f32, provider_from_env};
+use crate::domain::symbol_graph::{self, DerivedEdge, Observations};
 use crate::error::Error;
-use crate::storage::sqlite::SymbolEdge;
+use crate::storage::sqlite::FileObservation;
 use crate::storage::SqliteStore;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -47,20 +47,6 @@ struct EligibleFile {
     ext: String,
 }
 
-struct PendingFile {
-    rel: String,
-    file_id: Uuid,
-    local_ids: std::collections::HashMap<String, Uuid>,
-    symbols: Vec<crate::adapters::symbols::Symbol>,
-    raw_edges: Vec<crate::adapters::edges::RawEdge>,
-    /// Local `var -> type` bindings observed in this file, for receiver-type resolution.
-    bindings: Vec<crate::adapters::edges::RawBinding>,
-    /// The file itself is unchanged; only its edges are being re-resolved because
-    /// a name they depend on was added or removed elsewhere. Its symbols and
-    /// `contains` edges are left alone.
-    edges_only: bool,
-}
-
 /// Compute a hex-encoded SHA-256 digest of a string.
 pub fn sha256_hex(s: &str) -> String {
     let mut h = Sha256::new();
@@ -68,70 +54,16 @@ pub fn sha256_hex(s: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
-/// Candidate repo-relative file paths a module specifier could resolve to.
-/// `from_rel` is the importing file's repo-relative path; `spec` is the raw
-/// specifier (`./foo`, `../bar/baz`, `foo/bar`, `foo.bar` already slash-normalised
-/// by the extractor).
-fn module_spec_candidates(from_rel: &str, spec: &str) -> Vec<String> {
-    use std::path::Path;
-    let base = if spec.starts_with('.') || spec.starts_with('/') {
-        Path::new(from_rel)
-            .parent()
-            .map(|p| p.join(spec).to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| spec.replace('\\', "/"))
-    } else {
-        spec.replace('\\', "/")
-    };
-    // Normalise `a/b/../c` → `a/c` and strip `./` segments.
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in base.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    let s = parts.join("/");
-    [
-        s.clone(),
-        format!("{s}.ts"),
-        format!("{s}.tsx"),
-        format!("{s}.js"),
-        format!("{s}.jsx"),
-        format!("{s}.mjs"),
-        format!("{s}.py"),
-        format!("{s}.rb"),
-        format!("{s}.go"),
-        format!("{s}.java"),
-        format!("{s}.rs"),
-        format!("{s}/index.ts"),
-        format!("{s}/index.js"),
-        format!("{s}/__init__.py"),
-        format!("{s}/mod.rs"),
-    ]
-    .into_iter()
-    .filter(|c| !c.is_empty())
-    .collect()
-}
-
-/// Resolve a module specifier to a concrete file UUID in this repo, if one of the
-/// candidate paths exists.
-async fn resolve_spec_to_file(
-    store: &SqliteStore,
-    repo_id: Uuid,
-    from_rel: &str,
-    spec: &str,
-) -> Option<Uuid> {
-    for cand in module_spec_candidates(from_rel, spec) {
-        if let Ok(Some(fid)) = store.find_file_id_by_path(repo_id, &cand).await {
-            return Some(fid);
-        }
-    }
-    None
-}
-
+/// Ingest the working tree's symbol lane (docs/REFACTOR.md D8):
+///
+/// 1. record a new version of every eligible file whose content changed;
+/// 2. retire files that are gone (or, under the default pattern, no longer
+///    eligible);
+/// 3. derive the call graph, imports and communities from all current
+///    observations and reconcile them against their open rows.
+///
+/// Step 3 is a pure function of the current files, so an incremental run
+/// equals a clean rebuild, and a run over unchanged input writes nothing.
 pub async fn run(
     store: &Arc<SqliteStore>,
     params: IngestSymbolsParams,
@@ -172,10 +104,9 @@ pub async fn run(
     let mut processed = 0usize;
     let mut skipped = 0usize;
 
-    // Ensure repository record exists
     let repo = store.upsert_repository(repo_path_str, None).await?;
+    let _writer = store.lock_repository(repo.id).await?;
 
-    // Collect eligible files first so we can report total count in progress messages.
     let eligible: Vec<EligibleFile> = walkdir::WalkDir::new(&repo_path)
         .into_iter()
         .filter_entry(|e| !is_ignored_entry(e.path(), &repo_path, gitignore.as_ref()))
@@ -190,528 +121,141 @@ pub async fn run(
                 .unwrap_or(e.path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            let path = e.path().to_path_buf();
             let ext = e
                 .path()
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            if has_extractor_for_extension(&ext) && pattern.matches(&rel) {
-                Some(EligibleFile {
-                    path,
-                    rel,
-                    ext,
-                })
-            } else {
-                None
-            }
+            (has_extractor_for_extension(&ext) && pattern.matches(&rel)).then(|| EligibleFile {
+                path: e.path().to_path_buf(),
+                rel,
+                ext,
+            })
         })
         .collect();
     let total = eligible.len();
-    let embedding_provider = provider_from_env();
+    let stored_hashes = store.open_file_hashes(repo.id).await?;
+    let report = |processed: usize, skipped: usize| {
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(format!(
+                "indexing: {}/{} files ({} unchanged, {} re-indexed)",
+                processed + skipped,
+                total,
+                skipped,
+                processed
+            ));
+        }
+    };
 
-    // -------------------------------------------------------------------------
-    // Pass 1: ingest all symbols. Edge resolution is deferred to pass 2 so
-    // that cross-file call targets are already in the DB when we resolve them.
-    // -------------------------------------------------------------------------
-
-    let mut pending: Vec<PendingFile> = Vec::new();
-    let names_before = store.open_symbol_name_counts(repo.id).await?;
-
+    // 1. Record a new version of each changed file. A cancelled run stops here
+    // and still reconciles the graph with whatever it recorded.
+    let mut cancelled = false;
+    // Files whose current content cannot be indexed: their old version no
+    // longer describes them.
+    let mut unindexable: Vec<String> = Vec::new();
     for entry in &eligible {
-        // Check cancellation before each file so the job can be stopped cleanly.
         if cancel_token
             .as_ref()
             .map(|t| t.load(std::sync::atomic::Ordering::Relaxed))
             .unwrap_or(false)
         {
-            if let Some(ref tx) = progress_tx {
-                let _ = tx.send(format!(
-                    "indexing cancelled: {}/{} files processed so far ({} unchanged)",
-                    processed, total, skipped
-                ));
-            }
-            let mut resp = ArchResponse::empty();
-            resp.answer = Some(format!(
-                "Cancelled after {} file(s) ({} unchanged, skipped).",
-                processed, skipped
-            ));
-            resp.warnings = warnings;
-            resp.confidence = 1.0;
-            return Ok(IngestSymbolsResult {
-                response: resp,
-                files_total: total,
-                files_processed: processed,
-                files_unchanged: skipped,
-                communities_detected: 0,
-                cancelled: true,
-            });
+            cancelled = true;
+            break;
         }
 
-        let path = &entry.path;
-        if path.is_file() {
-            let rel = &entry.rel;
-            let ext = &entry.ext;
-
-            let content = match std::fs::read_to_string(path) {
-                Ok(content) => content,
-                Err(err) => {
-                    warnings.push(format!("skipped {}: {}", rel, err));
-                    continue;
-                }
-            };
-
-            // Incremental: skip files whose content hash hasn't changed.
-            let hash = sha256_hex(&content);
-            if !params.force {
-                let stored = store.get_file_content_hash(repo.id, rel).await.unwrap_or(None);
-                if stored.as_deref() == Some(hash.as_str()) {
-                    skipped += 1;
-                    // Report progress every 50 skipped files so the client knows we're alive.
-                    let done = processed + skipped;
-                    if done % 50 == 0 {
-                        if let Some(ref tx) = progress_tx {
-                            let _ = tx.send(format!(
-                                "indexing: {}/{} files ({} unchanged, {} re-indexed)",
-                                done, total, skipped, processed
-                            ));
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            let symbols = match extract_symbols_for_extension(ext, &content) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::info!(file = %rel, ext = %ext, error = %e, "symbol extraction failed");
-                    continue;
-                }
-            };
-
-            // Upsert file and symbols
-            let file_id = store.upsert_file(repo.id, rel, &now, &now).await?;
-
-            let current_symbols = symbols
-                .iter()
-                .map(|s| (s.name.clone(), s.kind.clone()))
-                .collect::<Vec<_>>();
-            store
-                .close_stale_symbols_for_file(file_id, &current_symbols, &now)
-                .await?;
-
-            for s in &symbols {
-                let decorators_json = if s.decorators.is_empty() {
-                    None
-                } else {
-                    serde_json::to_string(&s.decorators).ok()
-                };
-                store
-                    .insert_symbol(
-                        file_id,
-                        &s.name,
-                        &s.kind,
-                        s.start_line as i64,
-                        s.end_line as i64,
-                        &now,
-                        &now,
-                        s.signature.as_deref(),
-                        s.return_type.as_deref(),
-                        s.visibility.as_deref(),
-                        s.is_async,
-                        s.complexity,
-                        decorators_json.as_deref(),
-                    )
-                    .await?;
-
-                // Embed symbol name + kind if a provider is configured
-                if let Some(provider) = embedding_provider.as_ref() {
-                    let text = format!("{} {}", s.name, s.kind);
-                    if let Ok(vec) = provider.embed(&text).await {
-                        if !vec.is_empty() {
-                            if let Ok(Some(sym_id)) =
-                                store.find_symbol_id_in_file(file_id, &s.name).await
-                            {
-                                let blob = pack_f32(&vec);
-                                let _ = store.update_symbol_embedding(sym_id, &blob).await;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Build symbol ID map for pass 2 edge resolution.
-            let mut local_ids: std::collections::HashMap<String, Uuid> =
-                std::collections::HashMap::new();
-            for s in &symbols {
-                if let Ok(Some(id)) = store.find_symbol_id_in_file(file_id, &s.name).await {
-                    local_ids.insert(s.name.clone(), id);
-                }
-            }
-
-            // Collect raw edges; resolution deferred to pass 2 (all symbols in DB then).
-            let file_edges = extract_edges_for_extension(ext, &content);
-            let raw_edges = file_edges.edges;
-            let bindings = file_edges.bindings;
-
-            // Persist the new hash so this file is skipped on the next unchanged run.
-            let _ = store.update_file_content_hash(file_id, &hash).await;
-
-            processed += 1;
-            let done = processed + skipped;
-            // Report progress every 10 newly-processed files.
-            if done % 10 == 0 {
-                if let Some(ref tx) = progress_tx {
-                    let _ = tx.send(format!(
-                        "indexing: {}/{} files ({} unchanged, {} re-indexed)",
-                        done, total, skipped, processed
-                    ));
-                }
-            }
-
-            pending.push(PendingFile {
-                rel: rel.clone(),
-                file_id,
-                local_ids,
-                symbols,
-                raw_edges,
-                bindings,
-                edges_only: false,
-            });
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Retirement: a file that is gone (or, under the default pattern, no longer
-    // eligible) keeps no open symbols, edges, imports or routes, and edges that
-    // point at any retired symbol go back to unresolved. Without this an
-    // unchanged caller keeps a resolved edge to a symbol that no longer exists,
-    // which a full re-index would never produce. Runs before edge resolution so
-    // the name census below sees the final symbol set.
-    // -------------------------------------------------------------------------
-    {
-        let eligible_paths: std::collections::HashSet<&str> =
-            eligible.iter().map(|f| f.rel.as_str()).collect();
-        let default_pattern = params.pattern.is_none();
-        store
-            .retire_files_where(
-                repo.id,
-                &|path| {
-                    if default_pattern {
-                        !eligible_paths.contains(path)
-                    } else {
-                        !repo_path.join(path).is_file()
-                    }
-                },
-                &now,
-            )
-            .await?;
-        store.close_edges_from_retired_symbols(repo.id, &now).await?;
-        store.unresolve_edges_to_retired_symbols(repo.id).await?;
-    }
-
-    // -------------------------------------------------------------------------
-    // Name-dependent edges. Unique-name resolution (and the unresolved state)
-    // depends on how many symbols share a name repo-wide, so an unchanged file's
-    // edge can be stale after another file adds or drops a symbol with that name
-    // (a once-unique target turns ambiguous; an unresolved one gains a target;
-    // a better tier such as `import` now applies). Re-resolve the edges of every
-    // unchanged file that references a name whose symbol count changed this run.
-    // -------------------------------------------------------------------------
-    let mut refreshed = 0usize;
-    {
-        let after = store.open_symbol_name_counts(repo.id).await?;
-        let mut changed: Vec<String> = after
-            .iter()
-            .filter(|(name, n)| names_before.get(*name) != Some(*n))
-            .map(|(name, _)| name.clone())
-            .collect();
-        changed.extend(
-            names_before
-                .keys()
-                .filter(|name| !after.contains_key(*name))
-                .cloned(),
-        );
-        if !changed.is_empty() {
-            let already: std::collections::HashSet<String> =
-                pending.iter().map(|pf| pf.rel.clone()).collect();
-            let by_rel: std::collections::HashMap<&str, &EligibleFile> =
-                eligible.iter().map(|f| (f.rel.as_str(), f)).collect();
-            let mut rels = store
-                .files_with_open_edges_to_names(repo.id, &changed)
-                .await?;
-            rels.sort();
-            for rel in rels {
-                if already.contains(&rel) {
-                    continue;
-                }
-                let Some(entry) = by_rel.get(rel.as_str()) else {
-                    continue;
-                };
-                let Ok(content) = std::fs::read_to_string(&entry.path) else {
-                    continue;
-                };
-                let Some(file_id) = store.find_file_id_by_path(repo.id, &rel).await? else {
-                    continue;
-                };
-                let Ok(symbols) = extract_symbols_for_extension(&entry.ext, &content) else {
-                    continue;
-                };
-                let mut local_ids: std::collections::HashMap<String, Uuid> =
-                    std::collections::HashMap::new();
-                for s in &symbols {
-                    if let Ok(Some(id)) = store.find_symbol_id_in_file(file_id, &s.name).await {
-                        local_ids.insert(s.name.clone(), id);
-                    }
-                }
-                let file_edges = extract_edges_for_extension(&entry.ext, &content);
-                pending.push(PendingFile {
-                    rel,
-                    file_id,
-                    local_ids,
-                    symbols,
-                    raw_edges: file_edges.edges,
-                    bindings: file_edges.bindings,
-                    edges_only: true,
-                });
-                refreshed += 1;
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Pass 1.5: resolve each file's imports into `file_imports` and build an
-    // in-memory lookup keyed by (importing file, imported name) that the call
-    // resolver consults for the `import` tier.
-    // -------------------------------------------------------------------------
-    let mut imports_map: std::collections::HashMap<(Uuid, String), (Option<Uuid>, Option<Uuid>)> =
-        std::collections::HashMap::new();
-    for pf in &pending {
-        store.close_stale_file_imports_for_file(pf.file_id, &now).await?;
-        for raw in &pf.raw_edges {
-            if raw.edge_type != "imports" || raw.to_name.is_empty() || raw.to_name == "*" {
+        let content = match std::fs::read_to_string(&entry.path) {
+            Ok(content) => content,
+            Err(err) => {
+                warnings.push(format!("skipped {}: {}", entry.rel, err));
+                unindexable.push(entry.rel.clone());
                 continue;
             }
-            let to_file_id = match &raw.to_file {
-                Some(spec) => resolve_spec_to_file(store, repo.id, &pf.rel, spec).await,
-                None => None,
-            };
-            let to_symbol_id = match to_file_id {
-                Some(fid) => store
-                    .find_symbol_id_in_file(fid, &raw.to_name)
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            store
-                .insert_file_import(
-                    repo.id,
-                    pf.file_id,
-                    &raw.to_name,
-                    raw.to_file.as_deref(),
-                    to_file_id,
-                    to_symbol_id,
-                    &now,
-                )
-                .await?;
-            imports_map
-                .entry((pf.file_id, raw.to_name.clone()))
-                .or_insert((to_file_id, to_symbol_id));
+        };
+        let hash = sha256_hex(&content);
+        if !params.force && stored_hashes.get(&entry.rel) == Some(&hash) {
+            skipped += 1;
+            if (processed + skipped).is_multiple_of(50) {
+                report(processed, skipped);
+            }
+            continue;
+        }
+        let symbols = match extract_symbols_for_extension(&entry.ext, &content) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("skipped {}: symbol extraction failed: {}", entry.rel, e));
+                unindexable.push(entry.rel.clone());
+                continue;
+            }
+        };
+        let edges = extract_edges_for_extension(&entry.ext, &content);
+        let observation = FileObservation {
+            path: entry.rel.clone(),
+            content_hash: hash,
+            symbols,
+            refs: edges.edges,
+            bindings: edges.bindings,
+            routes: crate::adapters::routes::extract_routes_for_extension(&entry.ext, &content),
+        };
+        if processed == 0 {
+            mark_graph_behind(store, repo.id, &now).await?;
+        }
+        store.record_file_version(repo.id, &observation, &now).await?;
+        processed += 1;
+        if (processed + skipped).is_multiple_of(10) {
+            report(processed, skipped);
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Pass 2: resolve and insert edges — all symbols are in the DB now so
-    // cross-file targets can be resolved. Resolution tiers, best first:
-    // same-file (0.95) > receiver-type (0.9) > import (0.9) > module-path (0.8)
-    // > repo-wide unique name (0.6) > unresolved (0.3).
-    // -------------------------------------------------------------------------
-
-    // Pass 2a: emit `contains` edges for every pending file up front, so
-    // receiver-type resolution can consult them regardless of file walk order.
-    for pf in pending.iter().filter(|pf| !pf.edges_only) {
-        // The file is being re-ingested: retire its previous `contains` edges before
-        // emitting the current set (see `close_stale_edges_for_symbol`).
-        store.close_contains_edges_for_file(pf.file_id, &now).await?;
-        if pf.symbols.len() > 1 {
-            let mut sym_ids: Vec<(&crate::adapters::symbols::Symbol, Uuid)> = Vec::new();
-            for s in &pf.symbols {
-                if let Ok(Some(id)) = store.find_symbol_id_in_file(pf.file_id, &s.name).await {
-                    sym_ids.push((s, id));
-                }
+    // 2. Retire files that are gone. Under the default pattern a file that is
+    // no longer eligible (deleted, ignored, unsupported) is retired; under a
+    // custom pattern only files that no longer exist are, since the pattern
+    // narrows what this run looks at rather than what the index holds.
+    let eligible_paths: HashSet<&str> = eligible.iter().map(|f| f.rel.as_str()).collect();
+    let gone: Vec<String> = stored_hashes
+        .keys()
+        .filter(|path| {
+            if unindexable.contains(path) {
+                true
+            } else if params.pattern.is_none() {
+                !eligible_paths.contains(path.as_str())
+            } else {
+                !repo_path.join(path.as_str()).is_file()
             }
-            for (outer, outer_id) in &sym_ids {
-                for (inner, inner_id) in &sym_ids {
-                    if outer_id == inner_id {
-                        continue;
-                    }
-                    if outer.start_line < inner.start_line && outer.end_line >= inner.end_line {
-                        let edge = SymbolEdge {
-                            id: Uuid::new_v4(),
-                            repo_id: repo.id,
-                            from_id: *outer_id,
-                            to_id: Some(*inner_id),
-                            to_name: None,
-                            edge_type: "contains".to_string(),
-                            confidence: 1.0,
-                            valid_from: now.clone(),
-                            resolution: "contains".to_string(),
-                        };
-                        store.insert_symbol_edge(&edge).await?;
-                    }
-                }
-            }
-        }
+        })
+        .cloned()
+        .collect();
+    if processed == 0 && !gone.is_empty() {
+        mark_graph_behind(store, repo.id, &now).await?;
     }
+    store.retire_files(repo.id, &gone, &now).await?;
 
-    // Pass 2b: resolve and insert call / import / type edges.
-    for pf in &pending {
-        let mut closed_stale: std::collections::HashSet<Uuid> =
-            std::collections::HashSet::new();
-
-        // Local `(scope, var) -> type name` bindings for receiver-type resolution.
-        let binding_type: std::collections::HashMap<(&str, &str), &str> = pf
-            .bindings
-            .iter()
-            .map(|b| ((b.scope.as_str(), b.var.as_str()), b.type_name.as_str()))
-            .collect();
-
-        for raw in &pf.raw_edges {
-            let from_id = match pf.local_ids.get(&raw.from_name) {
-                Some(id) => *id,
-                None => continue,
-            };
-
-            // Close stale edges once per source symbol (not once per edge).
-            if closed_stale.insert(from_id) {
-                store.close_stale_edges_for_symbol(from_id, &now).await?;
-            }
-
-            let mut resolved_to: Option<Uuid> = None;
-            let mut confidence: f64 = 0.3;
-            let mut resolution: &str = "unresolved";
-
-            // Tier 1: same-file exact match (0.95).
-            if let Some(tid) = pf.local_ids.get(&raw.to_name) {
-                resolved_to = Some(*tid);
-                confidence = 0.95;
-                resolution = "same-file";
-            }
-
-            // Tier 2: receiver-type — `recv` is a local var of a known type; look
-            // up `to_name` as a member of that type via `contains` edges (0.9).
-            if resolved_to.is_none() && raw.edge_type == "calls" {
-                if let Some(recv) = raw.recv.as_deref() {
-                    if let Some(ty) = binding_type.get(&(raw.from_name.as_str(), recv)) {
-                        if let Ok(Some(tid)) = store
-                            .find_symbol_id_by_type_and_name(repo.id, ty, &raw.to_name)
-                            .await
-                        {
-                            resolved_to = Some(tid);
-                            confidence = 0.9;
-                            resolution = "receiver-type";
-                        }
-                    }
-                }
-            }
-
-            // Tier 3: import — `to_name` was imported into this file (0.9).
-            if resolved_to.is_none() {
-                if let Some((fid, sid)) =
-                    imports_map.get(&(pf.file_id, raw.to_name.clone())).copied()
-                {
-                    if let Some(sid) = sid {
-                        resolved_to = Some(sid);
-                        confidence = 0.9;
-                        resolution = "import";
-                    } else if let Some(fid) = fid {
-                        if let Ok(Some(sym_id)) =
-                            store.find_symbol_id_in_file(fid, &raw.to_name).await
-                        {
-                            resolved_to = Some(sym_id);
-                            confidence = 0.9;
-                            resolution = "import";
-                        }
-                    }
-                }
-            }
-
-            // Tier 4: module-path spec carried on the edge itself (0.8).
-            if resolved_to.is_none() {
-                if let Some(ref spec) = raw.to_file {
-                    if let Some(fid) =
-                        resolve_spec_to_file(store, repo.id, &pf.rel, spec).await
-                    {
-                        if let Ok(Some(sym_id)) =
-                            store.find_symbol_id_in_file(fid, &raw.to_name).await
-                        {
-                            resolved_to = Some(sym_id);
-                            confidence = 0.8;
-                            resolution = "module-path";
-                        }
-                    }
-                }
-            }
-
-            // Tier 5: repo-wide unique name (0.6).
-            if resolved_to.is_none() {
-                if let Ok(Some(tid)) = store
-                    .find_unique_symbol_id_in_repo(repo.id, &raw.to_name)
-                    .await
-                {
-                    resolved_to = Some(tid);
-                    confidence = 0.6;
-                    resolution = "unique-name";
-                }
-            }
-
-            let edge = SymbolEdge {
-                id: Uuid::new_v4(),
-                repo_id: repo.id,
-                from_id,
-                to_id: resolved_to,
-                to_name: Some(raw.to_name.clone()),
-                edge_type: raw.edge_type.to_string(),
-                confidence,
-                valid_from: now.clone(),
-                resolution: resolution.to_string(),
-            };
-            store.insert_symbol_edge(&edge).await?;
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Pass 3: re-resolve edges that were stored with to_id IS NULL from a prior
-    // single-pass run. Now that more symbols exist, many can be resolved.
-    // -------------------------------------------------------------------------
-    if let Ok(unresolved) = store.fetch_unresolved_symbol_edges(repo.id).await {
-        for (edge_id, _from_id, to_name, _edge_type) in unresolved {
-            if let Ok(Some(to_id)) = store
-                .find_unique_symbol_id_in_repo(repo.id, &to_name)
-                .await
-            {
-                let _ = store
-                    .resolve_symbol_edge(edge_id, to_id, 0.6, "unique-name")
-                    .await;
-            }
-        }
-    }
-
-    ingest_routes(store, repo.id, &eligible, &now).await?;
+    // 3. Derive and reconcile.
+    let observations = store.current_observations(repo.id).await?;
+    let (edges, imports) = symbol_graph::derive(&observations);
+    store
+        .reconcile_derived_graph(repo.id, &edges, &imports, &now)
+        .await?;
+    let communities = detect_communities(&observations, &edges);
+    store
+        .reconcile_communities(repo.id, &communities, &now)
+        .await?;
+    let communities_detected = communities.len();
 
     let mut resp = ArchResponse::empty();
-    let communities_detected = detect_and_persist_communities(store, repo.id, &now).await?;
-    let mut answer = format!(
-        "Processed {} file(s) for symbols ({} unchanged, skipped).",
-        processed, skipped
-    );
-    if refreshed > 0 {
-        answer.push_str(&format!(
-            " Re-resolved edges in {} unchanged file(s) whose targets changed name counts.",
-            refreshed
-        ));
+    let mut answer = if cancelled {
+        format!(
+            "Cancelled after {} of {} file(s) ({} unchanged, skipped).",
+            processed, total, skipped
+        )
+    } else {
+        format!(
+            "Processed {} file(s) for symbols ({} unchanged, skipped).",
+            processed, skipped
+        )
+    };
+    if !gone.is_empty() {
+        answer.push_str(&format!(" Retired {} file(s).", gone.len()));
     }
     if communities_detected > 0 {
         answer.push_str(&format!(" Detected {} communit(y/ies).", communities_detected));
@@ -726,12 +270,10 @@ pub async fn run(
     }
 
     resp.warnings = warnings;
-    resp.confidence = 1.0;
 
     for lane in ["symbol", "route", "community"] {
-        crate::tools::freshness::record_lane(store, repo.id, &repo_path, lane, "ok").await;
+        crate::tools::freshness::record_lane(store, repo.id, &repo_path, lane, if cancelled { "partial" } else { "ok" }).await;
     }
-    reverify_changed_anchors(store, repo.id, &repo_path).await;
 
     Ok(IngestSymbolsResult {
         response: resp,
@@ -739,135 +281,45 @@ pub async fn run(
         files_processed: processed,
         files_unchanged: skipped,
         communities_detected,
-        cancelled: false,
+        cancelled,
     })
 }
 
-async fn ingest_routes(
-    store: &SqliteStore,
-    repo_id: Uuid,
-    eligible: &[EligibleFile],
-    now: &str,
-) -> Result<(), Error> {
-    for file in eligible {
-        let content = match std::fs::read_to_string(&file.path) {
-            Ok(content) => content,
-            Err(_) => continue,
-        };
-        let routes = crate::adapters::routes::extract_routes_for_extension(&file.ext, &content);
-        // Close first: a file whose last route was removed must not keep it open.
-        store
-            .close_stale_routes_for_file(repo_id, &file.rel, now)
-            .await?;
-        if routes.is_empty() {
-            continue;
-        }
-
-        let file_id = store.upsert_file(repo_id, &file.rel, now, now).await?;
-        for route in &routes {
-            let handler_id = if let Some(ref handler_name) = route.handler_name {
-                store
-                    .find_symbol_id_in_file(file_id, handler_name)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            let resolution = if route.handler_name.is_none() {
-                "no-handler"
-            } else if handler_id.is_some() {
-                "handler-in-file"
-            } else {
-                "handler-unresolved"
-            };
-            store
-                .insert_route(
-                    Uuid::new_v4(),
-                    repo_id,
-                    route.method.as_deref(),
-                    &route.path,
-                    route.framework.as_deref(),
-                    handler_id,
-                    &file.rel,
-                    route.line as i64,
-                    1.0,
-                    now,
-                    resolution,
-                )
-                .await?;
-        }
-    }
-    Ok(())
+/// File versions are committed one by one and the graph is derived from them
+/// afterwards. Until `record_lane` replaces this status, graph reads say that
+/// relationships may be missing; a run that died leaves it for the next one.
+async fn mark_graph_behind(store: &Arc<SqliteStore>, repo_id: uuid::Uuid, now: &str) -> Result<(), Error> {
+    store
+        .upsert_index_lane(repo_id, "symbol", None, now, crate::tools::freshness::INDEXING, None)
+        .await
 }
 
-/// Warm the anchor-verification cache after a re-ingest: verify each open
-/// anchor against the new HEAD and store the result, so the next `cached`
-/// freshness manifest is O(1). Best-effort and bounded.
-async fn reverify_changed_anchors(
-    store: &Arc<SqliteStore>,
-    repo_id: Uuid,
-    repo_path: &std::path::Path,
-) {
-    let head = crate::tools::verify_evidence::resolve_head(repo_path);
-    let anchors = match store.open_anchors_for_repo(repo_id, 300).await {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-    let now = chrono::Utc::now().to_rfc3339();
-    for anchor in &anchors {
-        let v = crate::tools::verify_evidence::verify_anchor(
-            store, repo_id, repo_path, &head, anchor, &now,
-        )
-        .await;
-        let dup = store
-            .latest_verification(anchor.id, &head.repo_commit)
-            .await
-            .ok()
-            .flatten()
-            .map(|p| p.freshness == v.freshness && p.edit_class == v.edit_class)
-            .unwrap_or(false);
-        if !dup {
-            let _ = store.insert_anchor_verification(&v).await;
-        }
-    }
-}
-
-async fn detect_and_persist_communities(
-    store: &SqliteStore,
-    repo_id: Uuid,
-    now: &str,
-) -> Result<usize, Error> {
-    let symbols_with_files = store.get_symbols_with_files_for_repo(repo_id).await?;
-    if symbols_with_files.is_empty() {
-        return Ok(0);
-    }
-
-    let call_edges = store.get_call_edges_for_repo(repo_id).await?;
-    let nodes: Vec<Uuid> = symbols_with_files.iter().map(|(id, _, _)| *id).collect();
-    let labels = label_propagation(&nodes, &call_edges);
-    let mut communities: std::collections::HashMap<Uuid, Vec<(Uuid, String, String)>> =
-        std::collections::HashMap::new();
-    for (sym_id, sym_name, file_path) in &symbols_with_files {
-        let label = labels.get(sym_id).copied().unwrap_or(*sym_id);
-        communities
-            .entry(label)
+/// Label-propagation communities over the derived `calls`/`imports` edges,
+/// as `(label, member symbol ids)`. Every current symbol belongs to one.
+fn detect_communities(obs: &Observations, edges: &[DerivedEdge]) -> Vec<(String, Vec<String>)> {
+    let nodes: Vec<&str> = obs.symbols.iter().map(|s| s.id.as_str()).collect();
+    let links: Vec<(&str, &str)> = edges
+        .iter()
+        .filter(|e| e.edge_type == "calls" || e.edge_type == "imports")
+        .filter(|e| !e.resolution.starts_with("ambiguous-"))
+        .filter_map(|e| e.to_id.as_deref().map(|to| (e.from_id.as_str(), to)))
+        .collect();
+    let labels = label_propagation(&nodes, &links);
+    let mut groups: BTreeMap<&str, Vec<(String, String, String)>> = BTreeMap::new();
+    for s in &obs.symbols {
+        let path = obs.files.get(&s.file_id).cloned().unwrap_or_default();
+        groups
+            .entry(labels.get(s.id.as_str()).copied().unwrap_or(s.id.as_str()))
             .or_default()
-            .push((*sym_id, sym_name.clone(), file_path.clone()));
+            .push((s.id.clone(), s.name.clone(), path));
     }
-
-    store.close_stale_communities_for_repo(repo_id, now).await?;
-    for members in communities.values() {
-        let community_id = Uuid::new_v4();
-        let label = infer_community_label(members, 0);
-        store
-            .insert_community(community_id, repo_id, &label, members.len(), now)
-            .await?;
-        for (symbol_id, _, _) in members {
-            store.insert_community_member(community_id, *symbol_id).await?;
-        }
-    }
-    Ok(communities.len())
+    groups
+        .into_values()
+        .map(|members| {
+            let label = infer_community_label(&members);
+            (label, members.into_iter().map(|(id, _, _)| id).collect())
+        })
+        .collect()
 }
 
 /// The repository's `.archignore` (gitignore syntax), if it has one.
@@ -923,18 +375,13 @@ pub(crate) fn is_ignored_entry(path: &std::path::Path, repo_root: &std::path::Pa
 
 /// Label-propagation community detection over directed call/import edges treated as undirected.
 /// Returns a map from symbol_id -> community_label (another symbol_id used as representative).
-fn label_propagation(
-    nodes: &[Uuid],
-    edges: &[(Uuid, Uuid)],
-) -> std::collections::HashMap<Uuid, Uuid> {
-    use std::collections::HashMap;
-
+fn label_propagation<'a>(nodes: &[&'a str], edges: &[(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
     if nodes.is_empty() {
         return HashMap::new();
     }
 
     // Build undirected adjacency list
-    let mut adj: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for n in nodes {
         adj.entry(*n).or_default();
     }
@@ -944,7 +391,7 @@ fn label_propagation(
     }
 
     // Initialize: each node's label = itself
-    let mut labels: HashMap<Uuid, Uuid> = nodes.iter().map(|n| (*n, *n)).collect();
+    let mut labels: HashMap<&str, &str> = nodes.iter().map(|n| (*n, *n)).collect();
 
     // Iterate up to 20 rounds
     for _ in 0..20 {
@@ -962,7 +409,7 @@ fn label_propagation(
                 continue;
             }
             // Count label frequencies among neighbors
-            let mut freq: HashMap<Uuid, usize> = HashMap::new();
+            let mut freq: HashMap<&str, usize> = HashMap::new();
             for nb in neighbors {
                 let Some(&lbl) = labels.get(nb) else { continue };
                 *freq.entry(lbl).or_default() += 1;
@@ -990,10 +437,7 @@ fn label_propagation(
 }
 
 /// Derives a human-readable community label from its members.
-fn infer_community_label(
-    members: &[(Uuid, String, String)], // (symbol_id, name, file_path)
-    _internal_edges: usize,
-) -> String {
+fn infer_community_label(members: &[(String, String, String)] /* (symbol_id, name, file_path) */) -> String {
     if members.is_empty() {
         return "unknown".to_string();
     }
@@ -1096,10 +540,10 @@ mod tests {
             .upsert_repository(&repo_canon.to_string_lossy(), None)
             .await?;
         let files = store
-            .find_files_with_symbol(repo.id, "hello_world", None)
+            .symbols_named(repo.id, "hello_world", None)
             .await?;
         assert!(
-            files.iter().any(|p| p.ends_with("lib.rs")),
+            files.iter().any(|p| p.file.ends_with("lib.rs")),
             "files={:?}",
             files
         );
@@ -1181,15 +625,15 @@ mod tests {
             .upsert_repository(&repo_canon.to_string_lossy(), None)
             .await?;
         let old_files = store
-            .find_files_with_symbol(repo.id, "old_name", None)
+            .symbols_named(repo.id, "old_name", None)
             .await?;
         let new_files = store
-            .find_files_with_symbol(repo.id, "new_name", None)
+            .symbols_named(repo.id, "new_name", None)
             .await?;
 
         assert!(old_files.is_empty(), "old_files={:?}", old_files);
         assert!(
-            new_files.iter().any(|p| p.ends_with("lib.rs")),
+            new_files.iter().any(|p| p.file.ends_with("lib.rs")),
             "new_files={:?}",
             new_files
         );
@@ -1263,15 +707,15 @@ mod tests {
             .upsert_repository(&repo_canon.to_string_lossy(), None)
             .await?;
         let rust_files = store
-            .find_files_with_symbol(repo.id, "hello_world", None)
+            .symbols_named(repo.id, "hello_world", None)
             .await?;
         let ts_files = store
-            .find_files_with_symbol(repo.id, "webHandler", None)
+            .symbols_named(repo.id, "webHandler", None)
             .await?;
 
         assert!(rust_files.is_empty(), "rust_files={rust_files:?}");
         assert!(
-            ts_files.iter().any(|p| p.ends_with("app.ts")),
+            ts_files.iter().any(|p| p.file.ends_with("app.ts")),
             "ts_files={ts_files:?}"
         );
 
@@ -1328,7 +772,7 @@ mod tests {
             .upsert_repository(&repo_canon.to_string_lossy(), None)
             .await?;
         let generated_files = store
-            .find_files_with_symbol(repo.id, "ignored_build_output", None)
+            .symbols_named(repo.id, "ignored_build_output", None)
             .await?;
         assert!(generated_files.is_empty(), "files={generated_files:?}");
 
@@ -1406,7 +850,7 @@ pub fn caller() -> u32 { callee() }
 
         // Write .archignore as in user's file
         let arch = r#".*/
-!docs/guide.md
+!.agents/weaver/SKILL.md
 !migrations/
 !migrations/**
 !src/
@@ -1451,12 +895,12 @@ pub fn caller() -> u32 { callee() }
             .upsert_repository(&repo_canon.to_string_lossy(), None)
             .await?;
         let included = store
-            .find_files_with_symbol(repo.id, "included", None)
+            .symbols_named(repo.id, "included", None)
             .await?;
-        assert!(included.iter().any(|p| p.ends_with("lib.rs")), "included={:?}", included);
+        assert!(included.iter().any(|p| p.file.ends_with("lib.rs")), "included={:?}", included);
 
         let ignored = store
-            .find_files_with_symbol(repo.id, "ignored_in_claude", None)
+            .symbols_named(repo.id, "ignored_in_claude", None)
             .await?;
         assert!(ignored.is_empty(), "ignored={:?}", ignored);
 

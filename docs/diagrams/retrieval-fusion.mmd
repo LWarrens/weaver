@@ -2,17 +2,15 @@
 flowchart LR
     Q["<b>query</b> { text }"]
 
-    Q --> K["<b>Keyword</b><br/>SQLite FTS"]
+    Q --> K["<b>Keyword</b><br/>BM25"]
     Q --> S["<b>Semantic</b><br/>embeddings<br/><i>optional provider</i>"]
-    Q --> GR["<b>Graph</b><br/>BFS over typed<br/>temporal edges"]
 
-    K --> RRF
+    K --> RRF["<b>Reciprocal Rank Fusion</b><br/>relevance to the query"]
     S --> RRF
-    GR --> RRF
 
-    RRF["<b>Reciprocal Rank Fusion</b><br/>one ranked list from three"]
-
-    RRF --> OUT(["<b>Answer</b> + decisions · constraints ·<br/>evidence · confidence<br/><i>full retrieval provenance via explain_answer</i>"])
+    RRF --> GR["<b>Graph</b><br/>BFS from the top matches"]
+    RRF --> OUT(["<b>Answer</b>: matching decisions, then a few<br/>related ones named as such<br/><i>provenance with explain: true</i>"])
+    GR --> OUT
 
     style Q fill:#f7e6c4,stroke:#b8934a
     style K fill:#dbe9f6,stroke:#5b7fa6

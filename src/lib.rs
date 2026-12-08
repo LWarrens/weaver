@@ -4,13 +4,16 @@
 //! integration tests (`tests/`) and future embedders can drive the same code
 //! paths as the `weaver` binary.
 
+// Tests hold `env_guard` across awaits on purpose: each test owns a
+// current-thread runtime, and the lock serialises whole tests.
+#![cfg_attr(test, allow(clippy::await_holding_lock))]
+
 pub mod adapters;
 pub mod daemon;
 pub mod domain;
 pub mod embeddings;
 pub mod error;
 pub mod github;
-pub mod llm;
 pub mod server;
 pub mod storage;
 pub mod tools;

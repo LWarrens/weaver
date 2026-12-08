@@ -64,6 +64,8 @@ pub fn extract_symbols_for_extension(
 
 /// Return whether the extension is a source format this binary can actually parse.
 /// Uses cfg!() so the answer reflects which tree-sitter features were compiled in.
+// With every grammar enabled the arms are all `true`; they differ per feature set.
+#[allow(clippy::match_like_matches_macro)]
 pub fn has_extractor_for_extension(ext: &str) -> bool {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "json" => cfg!(feature = "tree-sitter-json"),

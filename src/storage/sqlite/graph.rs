@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-    DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+    DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
 };
 use crate::error::Error;
 
@@ -34,19 +34,11 @@ impl SqliteStore {
         use std::collections::{HashMap, HashSet, VecDeque};
 
         // ---- Step 1: find seed symbol IDs ----
-        let seed_rows = sqlx::query(
-            r#"SELECT s.id FROM symbols s
-               JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ? AND s.name = ? AND s.valid_to IS NULL"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(focus)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut seeds: Vec<String> = seed_rows
-            .iter()
-            .map(|r| r.get::<String, _>("id"))
+        let mut seeds: Vec<String> = self
+            .symbols_named(repo_id, focus, Some(valid_at))
+            .await?
+            .into_iter()
+            .map(|s| s.id)
             .collect();
 
         if seeds.is_empty() {
@@ -82,7 +74,7 @@ impl SqliteStore {
         let raw_edges = sqlx::query(
             r#"SELECT se.id AS edge_id, se.from_id, se.to_id, se.edge_type, se.confidence,
                       from_file.path AS from_file, COALESCE(to_file.path, '') AS to_file
-               FROM symbol_edges se
+               FROM resolved_symbol_edges se
                JOIN symbols from_sym ON from_sym.id = se.from_id
                JOIN files from_file ON from_file.id = from_sym.file_id
                LEFT JOIN symbols to_sym ON to_sym.id = se.to_id
@@ -275,243 +267,9 @@ impl SqliteStore {
         Ok((node_list, edges))
     }
 
-    // ADR lineage helpers
-    // -----------------------------------------------------------------------
-
-    /// Find an ADR document by flexible adr_id: accepts "ADR-0003", "ADR-3", "0003", or "3".
-    /// Returns the most recently ingested version (including closed/superseded ADRs).
-    pub async fn find_adr_by_adr_id_flex(
-        &self,
-        repo_id: Uuid,
-        adr_id: &str,
-    ) -> Result<Option<AdrDocument>, Error> {
-        // Extract numeric part: strip optional "ADR-" prefix (case-insensitive).
-        let s = adr_id.trim();
-        let numeric_str = s
-            .to_uppercase()
-            .strip_prefix("ADR-")
-            .map(str::to_string)
-            .unwrap_or_else(|| s.to_string());
-
-        let n: i64 = match numeric_str.parse() {
-            Ok(n) => n,
-            Err(_) => return Ok(None),
-        };
-
-        // Integer comparison on the part after '-' (or full adr_id if no '-').
-        let row = sqlx::query(
-            r#"SELECT id, repo_id, adr_id, title, status, date, context, decision,
-                      consequences, supersedes, superseded_by, file_mentions,
-                      service_mentions, module_mentions, source_uri,
-                      effective_from, effective_to, valid_from, valid_to,
-                      ingested_at, source_time, confidence
-               FROM adr_documents
-               WHERE repo_id = ?
-                 AND CAST(SUBSTR(adr_id, INSTR(adr_id, '-') + 1) AS INTEGER) = ?
-               ORDER BY valid_from DESC
-               LIMIT 1"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(n)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(|r| row_to_adr(&r)).transpose()
-    }
-
-    /// Walk supersession_edges backwards: return all AdrDocuments that the given
-    /// document superseded, up to `max_hops` hops, ordered by discovery (oldest first).
-    pub async fn get_supersession_predecessors(
-        &self,
-        doc_id: Uuid,
-        max_hops: usize,
-    ) -> Result<Vec<AdrDocument>, Error> {
-        let mut result: Vec<AdrDocument> = Vec::new();
-        let mut visited: Vec<Uuid> = vec![doc_id];
-        let mut frontier: Vec<Uuid> = vec![doc_id];
-
-        for _ in 0..max_hops {
-            if frontier.is_empty() {
-                break;
-            }
-            let mut next: Vec<Uuid> = Vec::new();
-            for id in frontier {
-                let rows = sqlx::query(
-                    r#"SELECT a.id, a.repo_id, a.adr_id, a.title, a.status, a.date, a.context,
-                              a.decision, a.consequences, a.supersedes, a.superseded_by,
-                              a.file_mentions, a.service_mentions, a.module_mentions, a.source_uri,
-                              a.effective_from, a.effective_to, a.valid_from, a.valid_to,
-                              a.ingested_at, a.source_time, a.confidence
-                       FROM supersession_edges se
-                       JOIN adr_documents a ON a.id = se.superseded_id
-                       WHERE se.superseder_id = ?"#,
-                )
-                .bind(id.to_string())
-                .fetch_all(&self.pool)
-                .await?;
-
-                for row in &rows {
-                    let doc = row_to_adr(row)?;
-                    if !visited.contains(&doc.id) {
-                        visited.push(doc.id);
-                        next.push(doc.id);
-                        result.push(doc);
-                    }
-                }
-            }
-            frontier = next;
-        }
-
-        Ok(result)
-    }
-
-    /// Walk supersession_edges forwards: return all AdrDocuments that superseded
-    /// the given document, up to `max_hops` hops, ordered by discovery (oldest first).
-    pub async fn get_supersession_successors(
-        &self,
-        doc_id: Uuid,
-        max_hops: usize,
-    ) -> Result<Vec<AdrDocument>, Error> {
-        let mut result: Vec<AdrDocument> = Vec::new();
-        let mut visited: Vec<Uuid> = vec![doc_id];
-        let mut frontier: Vec<Uuid> = vec![doc_id];
-
-        for _ in 0..max_hops {
-            if frontier.is_empty() {
-                break;
-            }
-            let mut next: Vec<Uuid> = Vec::new();
-            for id in frontier {
-                let rows = sqlx::query(
-                    r#"SELECT a.id, a.repo_id, a.adr_id, a.title, a.status, a.date, a.context,
-                              a.decision, a.consequences, a.supersedes, a.superseded_by,
-                              a.file_mentions, a.service_mentions, a.module_mentions, a.source_uri,
-                              a.effective_from, a.effective_to, a.valid_from, a.valid_to,
-                              a.ingested_at, a.source_time, a.confidence
-                       FROM supersession_edges se
-                       JOIN adr_documents a ON a.id = se.superseder_id
-                       WHERE se.superseded_id = ?"#,
-                )
-                .bind(id.to_string())
-                .fetch_all(&self.pool)
-                .await?;
-
-                for row in &rows {
-                    let doc = row_to_adr(row)?;
-                    if !visited.contains(&doc.id) {
-                        visited.push(doc.id);
-                        next.push(doc.id);
-                        result.push(doc);
-                    }
-                }
-            }
-            frontier = next;
-        }
-
-        Ok(result)
-    }
 }
 
 impl SqliteStore {
-    /// Returns (from_id, to_id) pairs for calls/imports edges in the repo (active only, to_id not null).
-    pub async fn get_call_edges_for_repo(&self, repo_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT from_id, to_id FROM symbol_edges
-               WHERE repo_id = ? AND to_id IS NOT NULL AND valid_to IS NULL
-                 AND edge_type IN ('calls', 'imports')"#,
-        )
-        .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let from_str: String = row.get("from_id");
-            let to_str: String = row.get("to_id");
-            let from = Uuid::parse_str(&from_str).map_err(|e| Error::Parse(e.to_string()))?;
-            let to = Uuid::parse_str(&to_str).map_err(|e| Error::Parse(e.to_string()))?;
-            out.push((from, to));
-        }
-        Ok(out)
-    }
-
-    /// Returns (symbol_id, symbol_name, file_path) for all active symbols in repo.
-    pub async fn get_symbols_with_files_for_repo(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<Vec<(Uuid, String, String)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT s.id, s.name, f.path FROM symbols s
-               JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ? AND s.valid_to IS NULL"#,
-        )
-        .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let id_str: String = row.get("id");
-            let id = Uuid::parse_str(&id_str).map_err(|e| Error::Parse(e.to_string()))?;
-            out.push((id, row.get("name"), row.get("path")));
-        }
-        Ok(out)
-    }
-
-    /// Marks all existing communities for a repo as closed (sets valid_to).
-    pub async fn close_stale_communities_for_repo(
-        &self,
-        repo_id: Uuid,
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE communities SET valid_to = ? WHERE repo_id = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(repo_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Inserts a community record.
-    pub async fn insert_community(
-        &self,
-        id: Uuid,
-        repo_id: Uuid,
-        label: &str,
-        size: usize,
-        valid_from: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT OR IGNORE INTO communities (id, repo_id, label, size, valid_from) VALUES (?,?,?,?,?)",
-        )
-        .bind(id.to_string())
-        .bind(repo_id.to_string())
-        .bind(label)
-        .bind(size as i64)
-        .bind(valid_from)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Inserts a community membership link.
-    pub async fn insert_community_member(
-        &self,
-        community_id: Uuid,
-        symbol_id: Uuid,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT OR IGNORE INTO community_members (community_id, symbol_id) VALUES (?,?)",
-        )
-        .bind(community_id.to_string())
-        .bind(symbol_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Returns communities with their file paths and member names for a repo.
     /// Returns Vec of (community_id, label, size, Vec<file_path>, Vec<symbol_name>)
     pub async fn get_communities_for_repo(
@@ -620,17 +378,6 @@ impl SqliteStore {
         .fetch_one(&self.pool)
         .await?;
 
-        let constraints_embedded: i64 = sqlx::query_scalar(
-            r#"SELECT COUNT(*) FROM constraints c
-               JOIN decisions d ON d.id = c.decision_id
-               LEFT JOIN adr_documents a ON a.id = d.adr_id
-               LEFT JOIN episodes e ON e.id = d.episode_id
-               WHERE (a.repo_id = ? OR e.repo_id = ?) AND c.embedding IS NOT NULL"#,
-        )
-        .bind(&rid).bind(&rid)
-        .fetch_one(&self.pool)
-        .await?;
-
         let constraints_last_ingested_at: Option<String> = sqlx::query_scalar(
             r#"SELECT MAX(c.ingested_at) FROM constraints c
                JOIN decisions d ON d.id = c.decision_id
@@ -644,13 +391,6 @@ impl SqliteStore {
 
         let episodes_total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM episodes WHERE repo_id = ?",
-        )
-        .bind(&rid)
-        .fetch_one(&self.pool)
-        .await?;
-
-        let episodes_embedded: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM episodes WHERE repo_id = ? AND embedding IS NOT NULL",
         )
         .bind(&rid)
         .fetch_one(&self.pool)
@@ -691,13 +431,6 @@ impl SqliteStore {
         .fetch_one(&self.pool)
         .await?;
 
-        let prs_embedded: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pull_requests WHERE repo_id = ? AND embedding IS NOT NULL",
-        )
-        .bind(&rid)
-        .fetch_one(&self.pool)
-        .await?;
-
         let prs_last_ingested_at: Option<String> = sqlx::query_scalar(
             "SELECT MAX(ingested_at) FROM pull_requests WHERE repo_id = ?",
         )
@@ -706,16 +439,8 @@ impl SqliteStore {
         .await?;
 
         let symbols_total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.repo_id = ?",
-        )
-        .bind(&rid)
-        .fetch_one(&self.pool)
-        .await?;
-
-        let symbols_embedded: i64 = sqlx::query_scalar(
-            r#"SELECT COUNT(*) FROM symbols s
-               JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ? AND s.embedding IS NOT NULL"#,
+            "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.repo_id = ? AND s.valid_to IS NULL",
         )
         .bind(&rid)
         .fetch_one(&self.pool)
@@ -750,147 +475,46 @@ impl SqliteStore {
             decisions_embedded,
             decisions_last_ingested_at,
             constraints_total,
-            constraints_embedded,
             constraints_last_ingested_at,
             episodes_total,
-            episodes_embedded,
             episodes_last_ingested_at,
             commits_total,
             commits_embedded,
             commits_last_ingested_at,
             prs_total,
-            prs_embedded,
             prs_last_ingested_at,
             symbols_total,
-            symbols_embedded,
             symbols_last_ingested_at,
             files_total,
             files_last_ingested_at,
         })
     }
 
-    /// Returns (orphaned_file_paths, total_active_files) for a repo.
-    /// A file is orphaned if no active decision_code_link references its path.
-    pub async fn find_orphaned_files(
+    /// Current files under `path_prefix`, in path order, each with whether an
+    /// open decision of this repository names it.
+    pub async fn files_named_by_decisions(
         &self,
         repo_id: Uuid,
         path_prefix: Option<&str>,
-    ) -> Result<(Vec<String>, i64), Error> {
-        let rid = repo_id.to_string();
-
-        let total: i64 = if let Some(prefix) = path_prefix {
-            sqlx::query_scalar(
-                "SELECT COUNT(*) FROM files WHERE repo_id = ? AND valid_to IS NULL AND path LIKE ?",
-            )
-            .bind(&rid)
-            .bind(format!("{prefix}%"))
-            .fetch_one(&self.pool)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT COUNT(*) FROM files WHERE repo_id = ? AND valid_to IS NULL",
-            )
-            .bind(&rid)
-            .fetch_one(&self.pool)
-            .await?
-        };
-
-        let base_sql = r#"
-            SELECT f.path FROM files f
-            WHERE f.repo_id = ? AND f.valid_to IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM decision_code_links dcl
-                  JOIN decisions d ON d.id = dcl.decision_id
-                  LEFT JOIN adr_documents a ON a.id = d.adr_id
-                  LEFT JOIN episodes e ON e.id = d.episode_id
-                  WHERE (a.repo_id = ? OR e.repo_id = ?)
-                    AND dcl.file_path = f.path
-                    AND dcl.valid_to IS NULL
-              )"#;
-
-        let rows: Vec<String> = if let Some(prefix) = path_prefix {
-            sqlx::query_scalar(&format!("{base_sql} AND f.path LIKE ? ORDER BY f.path"))
-                .bind(&rid)
-                .bind(&rid)
-                .bind(&rid)
-                .bind(format!("{prefix}%"))
-                .fetch_all(&self.pool)
-                .await?
-        } else {
-            sqlx::query_scalar(&format!("{base_sql} ORDER BY f.path"))
-                .bind(&rid)
-                .bind(&rid)
-                .bind(&rid)
-                .fetch_all(&self.pool)
-                .await?
-        };
-
-        Ok((rows, total))
-    }
-
-    /// Returns (orphaned_symbol tuples, total_active_symbols) for a repo.
-    /// A symbol is orphaned if no active decision_code_link names it.
-    pub async fn find_orphaned_symbols(
-        &self,
-        repo_id: Uuid,
-        path_prefix: Option<&str>,
-    ) -> Result<(Vec<(String, String, String, Option<i64>)>, i64), Error> {
-        let rid = repo_id.to_string();
-
-        let total: i64 = if let Some(prefix) = path_prefix {
-            sqlx::query_scalar(
-                r#"SELECT COUNT(*) FROM symbols s
-                   JOIN files f ON f.id = s.file_id
-                   WHERE f.repo_id = ? AND s.valid_to IS NULL AND f.path LIKE ?"#,
-            )
-            .bind(&rid)
-            .bind(format!("{prefix}%"))
-            .fetch_one(&self.pool)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.repo_id = ? AND s.valid_to IS NULL",
-            )
-            .bind(&rid)
-            .fetch_one(&self.pool)
-            .await?
-        };
-
-        let base_sql = r#"
-            SELECT s.name, s.kind, f.path, s.line
-            FROM symbols s
-            JOIN files f ON f.id = s.file_id
-            WHERE f.repo_id = ? AND s.valid_to IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM decision_code_links dcl
-                  WHERE dcl.symbol = s.name AND dcl.valid_to IS NULL
-              )"#;
-
-        let rows = if let Some(prefix) = path_prefix {
-            sqlx::query(&format!("{base_sql} AND f.path LIKE ? ORDER BY f.path, s.name"))
-                .bind(&rid)
-                .bind(format!("{prefix}%"))
-                .fetch_all(&self.pool)
-                .await?
-        } else {
-            sqlx::query(&format!("{base_sql} ORDER BY f.path, s.name"))
-                .bind(&rid)
-                .fetch_all(&self.pool)
-                .await?
-        };
-
-        let result = rows
-            .into_iter()
-            .map(|row| {
-                let name: String = row.get("name");
-                let kind: String = row.get("kind");
-                let path: String = row.get("path");
-                let line: Option<i64> = row.get("line");
-                (name, kind, path, line)
-            })
-            .collect();
-
-        Ok((result, total))
+    ) -> Result<Vec<(String, bool)>, Error> {
+        let rows = sqlx::query(
+            r#"SELECT f.path, EXISTS (
+                     SELECT 1 FROM decision_code_links dcl
+                     JOIN decisions d ON d.id = dcl.decision_id
+                     LEFT JOIN adr_documents a ON a.id = d.adr_id
+                     LEFT JOIN episodes e ON e.id = d.episode_id
+                     WHERE (a.repo_id = ?1 OR e.repo_id = ?1)
+                       AND dcl.file_path = f.path AND dcl.valid_to IS NULL) AS named
+               FROM files f
+               WHERE f.repo_id = ?1 AND f.valid_to IS NULL
+                 AND substr(f.path, 1, length(?2)) = ?2
+               ORDER BY f.path"#,
+        )
+        .bind(repo_id.to_string())
+        .bind(path_prefix.unwrap_or(""))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| (r.get("path"), r.get("named"))).collect())
     }
 
     /// Decisions added/removed in the half-open window [from, to).

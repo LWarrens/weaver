@@ -64,7 +64,7 @@ pub async fn run(
     let limit = params.limit.unwrap_or(5);
     let mut warnings: Vec<String> = vec![];
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     // ------------------------------------------------------------------
     // Resolve target → (decision_id, adr_id_str, title, body_text, file_mentions, embedding)
@@ -87,7 +87,6 @@ pub async fn run(
             &target_decision_id,
             &target_text,
             target_embedding.as_deref(),
-            &terms,
             limit,
         )
         .await?;
@@ -146,7 +145,7 @@ async fn resolve_target(
     warnings: &mut Vec<String>,
 ) -> Result<(String, String, String, String, Vec<String>, Option<Vec<u8>>), Error> {
     // Try by ADR ID first (e.g. "ADR-0042" or "0042")
-    if let Some(row) = store.find_adr_document_by_adr_id(repo_id, target).await? {
+    if let Some(row) = store.find_current_adr_by_id(repo_id, target).await? {
         let body = format!(
             "{} {} {}",
             row.context.as_deref().unwrap_or(""),
@@ -159,7 +158,6 @@ async fn resolve_target(
         let (decision_id, embedding) = store
             .find_decision_for_adr(repo_id, row.id)
             .await?
-            .map(|(id, emb)| (id, emb))
             .unwrap_or_else(|| (row.id.to_string(), None));
 
         return Ok((decision_id, row.adr_id, row.title, body, file_mentions, embedding));
@@ -168,8 +166,7 @@ async fn resolve_target(
     // Try by decision UUID
     if let Ok(uuid) = uuid::Uuid::parse_str(target) {
         if let Some((summary, embedding)) = store.find_decision_with_embedding(repo_id, uuid).await? {
-            let file_mentions =
-                store.file_mentions_for_decision(repo_id, &summary.id).await?;
+            let file_mentions = store.file_mentions_for_decision(&summary.id).await?;
             let body = summary.text.clone();
             return Ok((
                 summary.id,
@@ -202,34 +199,19 @@ async fn suggest_decisions(
     self_id: &str,
     target_text: &str,
     target_embedding: Option<&[u8]>,
-    terms: &[String],
     limit: usize,
 ) -> Result<Vec<LinkCandidate>, Error> {
     use std::collections::HashMap;
 
-    // keyword scores
+    // keyword scores, relative to the most relevant other decision
     let keyword_hits = store
-        .search_decisions_ranked(repo_id, target_text, None, 0.0)
+        .score_decisions(repo_id, target_text, None, 0.0, Some(self_id))
         .await?;
-
-    let max_kw = keyword_hits
-        .iter()
-        .filter(|d| d.id != self_id)
-        .map(|d| term_frequency(d, terms))
-        .max()
-        .unwrap_or(1)
-        .max(1) as f64;
+    let best = keyword_hits.first().map_or(1.0, |(_, score)| *score);
 
     let mut scores: HashMap<String, (String, f64, String)> = HashMap::new(); // id → (title, conf, reason)
-
-    for d in keyword_hits.iter().filter(|d| d.id != self_id) {
-        let kw_score = term_frequency(d, terms) as f64 / max_kw;
-        if kw_score > 0.0 {
-            scores
-                .entry(d.id.clone())
-                .or_insert_with(|| (d.title.clone(), 0.0, "keyword overlap".to_string()))
-                .1 = (scores.get(&d.id).map(|e| e.1).unwrap_or(0.0) + kw_score) / 2.0 + kw_score / 2.0;
-        }
+    for (d, score) in keyword_hits {
+        scores.insert(d.id, (d.title, score / best, "keyword overlap".to_string()));
     }
 
     // embedding scores
@@ -463,11 +445,6 @@ fn extract_terms(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn term_frequency(d: &crate::domain::entities::DecisionSummary, terms: &[String]) -> usize {
-    let haystack = format!("{} {}", d.title, d.text).to_lowercase();
-    terms.iter().map(|t| haystack.matches(t.as_str()).count()).sum()
-}
-
 fn term_frequency_str(text: &str, terms: &[String]) -> usize {
     let lower = text.to_lowercase();
     terms.iter().map(|t| lower.matches(t.as_str()).count()).sum()
@@ -540,6 +517,19 @@ mod tests {
             .iter()
             .find(|c| c.title.to_lowercase().contains("wal") || c.title.to_lowercase().contains("sqlite"));
         assert!(adr2_candidate.is_some(), "ADR-0002 should be a candidate");
+
+        // The same decision named by its UUID yields the same target.
+        let by_uuid = run(
+            &store,
+            ProposeLinksParams {
+                repo_path: repo.to_string_lossy().to_string(),
+                target: result.target_id.clone(),
+                limit: Some(5),
+            },
+        )
+        .await?;
+        assert_eq!(by_uuid.target_adr_id, "ADR-0001");
+        assert_eq!(by_uuid.target_id, result.target_id);
         Ok(())
     }
 

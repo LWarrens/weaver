@@ -10,12 +10,20 @@ use crate::error::Error;
 use crate::storage::SqliteStore;
 
 const MAX_COMMUNITIES: usize = 30;
+const MAX_PACKAGES: usize = 50;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetArchitectureParams {
     pub repo_path: String,
     #[serde(default)]
     pub valid_at: Option<String>,
+    /// Maximum decisions to list. `total_decisions` is always complete.
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    50
 }
 
 #[derive(Debug, Serialize)]
@@ -38,8 +46,15 @@ pub struct GetArchitectureResult {
     pub repo_path: String,
     pub counts: BTreeMap<String, i64>,
     pub active_decisions: Vec<DecisionRef>,
+    pub total_decisions: usize,
     pub communities: Vec<CommunitySummary>,
     pub total_communities: usize,
+    /// The build workspace's packages and what each depends on, as the build
+    /// system declares them (`sync_build_graph`); communities, by contrast, are
+    /// inferred from calls. Absent when none is recorded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<crate::storage::sqlite::PackageOverview>,
+    pub total_packages: usize,
     pub warnings: Vec<String>,
     pub temporal_context: TemporalContext,
 }
@@ -70,11 +85,13 @@ pub async fn run(
         })?;
     }
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
     let valid_at = params.valid_at.as_deref();
     let all_decisions = store.list_all_decisions(repo.id, valid_at).await?;
+    let total_decisions = all_decisions.len();
     let active_decisions: Vec<DecisionRef> = all_decisions
         .into_iter()
+        .take(params.limit)
         .map(|d| DecisionRef {
             id: d.id,
             title: d.title,
@@ -96,10 +113,16 @@ pub async fn run(
         })
         .collect();
 
+    let mut packages = store
+        .build_overview(repo.id, valid_at.unwrap_or(&now))
+        .await?;
+    let total_packages = packages.len();
+    packages.truncate(MAX_PACKAGES);
+
     let mut warnings = vec![];
     if active_decisions.is_empty() {
         warnings.push(
-            "no active decisions found; run sync_adrs_from_git or record_decision_episode".to_string(),
+            "no active decisions found; run sync_adrs_from_git or record_observation".to_string(),
         );
     }
     if counts.get("symbols").copied().unwrap_or_default() == 0 {
@@ -107,14 +130,11 @@ pub async fn run(
             "no symbols indexed; run ingest_symbols for code-level lookup".to_string(),
         );
     }
-    if counts.get("temporal_edges").copied().unwrap_or_default() == 0 {
-        warnings.push("general temporal graph edges are not populated yet".to_string());
-    }
 
     Ok(GetArchitectureResult {
         answer: format!(
             "Repository has {} active decision(s), {} constraint(s), {} indexed symbol(s), and {} detected communit(y/ies){}.",
-            active_decisions.len(),
+            total_decisions,
             counts.get("constraints").copied().unwrap_or_default(),
             counts.get("symbols").copied().unwrap_or_default(),
             total_communities,
@@ -127,8 +147,11 @@ pub async fn run(
         repo_path: repo_path_str.to_string(),
         counts,
         active_decisions,
+        total_decisions,
         communities,
         total_communities,
+        packages,
+        total_packages,
         warnings,
         temporal_context: TemporalContext {
             valid_at: params.valid_at,
@@ -150,11 +173,22 @@ mod tests {
         store.run_migrations().await.expect("migrations");
         let store = Arc::new(store);
 
+        // An empty repository that has been registered, as any ingest does.
+
+        store
+
+            .upsert_repository(&dunce::canonicalize(dir.path()).unwrap().to_string_lossy(), None)
+
+            .await
+
+            .unwrap();
+
         let result = run(
             &store,
             GetArchitectureParams {
                 repo_path: dir.path().to_string_lossy().to_string(),
                 valid_at: None,
+                limit: default_limit(),
             },
         )
         .await

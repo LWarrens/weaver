@@ -14,6 +14,10 @@ use crate::storage::SqliteStore;
 pub struct DeleteRepoParams {
     /// Absolute path to the repository root (must match a stored repository path exactly).
     pub repo_path: String,
+    /// Required to delete a repository that has recorded episodes: they, and the
+    /// decisions recorded from them, cannot be rebuilt from the repository.
+    #[serde(default)]
+    pub include_episodes: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -31,8 +35,29 @@ pub async fn run(
     store: &Arc<SqliteStore>,
     params: DeleteRepoParams,
 ) -> Result<DeleteRepoResult, Error> {
-    let repo_path = params.repo_path.trim().to_string();
+    // A deleted directory cannot be canonicalized; its index must stay removable.
+    let given = params.repo_path.trim();
+    let repo_path = dunce::canonicalize(given)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| given.to_string());
 
+    let _writer = match store.lookup_repository(&repo_path).await? {
+        Some(repo) => {
+            let lock = store.lock_repository(repo.id).await?;
+            let episodes = store.count_recorded_episodes(repo.id).await?;
+            if episodes > 0 && !params.include_episodes {
+                return Err(Error::InvalidInput {
+                    field: "include_episodes",
+                    reason: format!(
+                        "{episodes} recorded episode(s) cannot be rebuilt from the repository; \
+                         pass include_episodes: true to delete them too"
+                    ),
+                });
+            }
+            Some(lock)
+        }
+        None => None,
+    };
     let deleted = store.delete_repository(&repo_path).await?;
 
     if deleted {
@@ -83,14 +108,6 @@ More memory use.
     #[tokio::test]
     async fn delete_repository_empties_every_table() -> Result<(), Box<dyn std::error::Error>> {
         let _guard = crate::env_guard();
-        // Mock LLM so episode fact extraction produces free-text temporal edges,
-        // which are the ones that cannot be scoped by entity id.
-        std::env::set_var("WEAVER_LLM_PROVIDER", "mock");
-        std::env::set_var(
-            "WEAVER_LLM_RESPONSE",
-            r#"[{"subject":"api","relation":"must_use","object":"cache","confidence":0.8}]"#,
-        );
-
         let td = tempfile::tempdir()?;
         let root = td.path().join("repo");
         fs::create_dir_all(root.join("src"))?;
@@ -169,7 +186,7 @@ More memory use.
         // An episode-sourced decision: the branch delete_repository used to miss.
         crate::tools::record_episode::run(
             &store,
-            crate::tools::record_episode::RecordDecisionEpisodeParams {
+            crate::tools::record_episode::RecordObservationParams {
                 repo_path: repo_path.clone(),
                 source: "meeting:design".to_string(),
                 source_uri: None,
@@ -182,12 +199,25 @@ More memory use.
                     affected_files: vec!["src/cache.rs".to_string()],
                     entities: vec!["api".to_string()],
                 }]),
-                dedup_threshold: None,
             },
         )
         .await?;
 
-        // `table_count` is allowlisted, so count directly for full coverage.
+        // A free-text fact edge written by an earlier version's extraction: it matches no entity
+        // id, so it can only be scoped by the episode it cites. Existing databases still hold them.
+        let episode: String = sqlx::query_scalar("SELECT id FROM episodes WHERE source = 'meeting:design'")
+            .fetch_one(store.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO temporal_edges (id, edge_type, source_id, source_type, target_id, target_type,
+                 valid_from, ingested_at, confidence, evidence_refs)
+             VALUES ('legacy-fact', 'must_use', 'api', 'fact_subject', 'cache', 'fact_object',
+                 '2026-01-02T03:04:05Z', '2026-01-02T03:04:05Z', 0.8, ?)",
+        )
+        .bind(format!("[\"{episode}\"]"))
+        .execute(store.pool())
+        .await?;
+
         async fn count(store: &SqliteStore, table: &str) -> Result<i64, Error> {
             Ok(
                 sqlx::query_scalar(&format!("SELECT COUNT(*) FROM \"{table}\""))
@@ -208,7 +238,18 @@ More memory use.
             );
         }
 
-        let result = run(&store, DeleteRepoParams { repo_path: repo_path.clone() }).await?;
+        let mut params = DeleteRepoParams {
+            repo_path: repo_path.clone(),
+            include_episodes: false,
+        };
+        let refused = run(&store, params).await;
+        assert!(matches!(refused, Err(Error::InvalidInput { field: "include_episodes", .. })));
+        assert!(count(&store, "decisions").await? > 0);
+        params = DeleteRepoParams {
+            repo_path: repo_path.clone(),
+            include_episodes: true,
+        };
+        let result = run(&store, params).await?;
         assert!(result.deleted, "repository should have been deleted");
 
         // Every table in the schema must now be empty. Enumerated from
@@ -230,8 +271,6 @@ More memory use.
             );
         }
 
-        std::env::remove_var("WEAVER_LLM_PROVIDER");
-        std::env::remove_var("WEAVER_LLM_RESPONSE");
         Ok(())
     }
 }

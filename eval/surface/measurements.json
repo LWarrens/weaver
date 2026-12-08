@@ -1,0 +1,75 @@
+{
+ "discovery": {
+  "tools": 7,
+  "tools_list_bytes": 11147,
+  "instructions_bytes": 815
+ },
+ "calls": [
+  {
+   "label": "first sync (empty database)",
+   "tool": "sync_incremental",
+   "ms": 11075,
+   "bytes": 108
+  },
+  {
+   "label": "sync, nothing changed",
+   "tool": "sync_incremental",
+   "ms": 1028,
+   "bytes": 108
+  },
+  {
+   "label": "record a 400-byte observation",
+   "tool": "record_observation",
+   "ms": 29,
+   "bytes": 242
+  },
+  {
+   "label": "query: retraction transaction note",
+   "tool": "query",
+   "ms": 300,
+   "bytes": 4079
+  },
+  {
+   "label": "query: no-op sync cost",
+   "tool": "query",
+   "ms": 420,
+   "bytes": 10347
+  },
+  {
+   "label": "query: build topology never excludes",
+   "tool": "query",
+   "ms": 239,
+   "bytes": 5170
+  },
+  {
+   "label": "query: why are decisions closed not deleted",
+   "tool": "query",
+   "ms": 243,
+   "bytes": 10229
+  },
+  {
+   "label": "find_decisions_for_code (src/tools/retract.rs)",
+   "tool": "find_decisions_for_code",
+   "ms": 55,
+   "bytes": 321
+  },
+  {
+   "label": "focused_file_brief (src/tools/retract.rs)",
+   "tool": "focused_file_brief",
+   "ms": 193,
+   "bytes": 3606
+  },
+  {
+   "label": "inspect_change (2 files)",
+   "tool": "inspect_change_against_decisions",
+   "ms": 538,
+   "bytes": 15352
+  },
+  {
+   "label": "retract the observation with a note",
+   "tool": "retract",
+   "ms": 29,
+   "bytes": 291
+  }
+ ]
+}

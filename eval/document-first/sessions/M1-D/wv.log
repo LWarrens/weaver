@@ -1,0 +1,3 @@
+{"tool": "query", "args": ["{\"query\":\"inspect_change impact precision dependents reach\"}"], "ms": 46, "bytes": 5956}
+{"tool": "query", "args": ["{\"query\":\"rejected approaches exclusion qualify invariants N4 N5 N6 N3\"}"], "ms": 11, "bytes": 4103}
+{"tool": "query", "args": ["{\"query\":\"invariant relationship qualified never excluded dependent references seen using\"}"], "ms": 10, "bytes": 4230}

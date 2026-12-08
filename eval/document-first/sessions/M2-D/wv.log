@@ -1,0 +1,2 @@
+{"tool": "query", "args": ["{\"query\":\"sync_bazel_capture partial capture stale targets\"}"], "ms": 10, "bytes": 6260}
+{"tool": "query", "args": ["{\"query\":\"Bazel capture speaks only for the targets it describes freshness stale never run Bazel\",\"top_k\":3}"], "ms": 11, "bytes": 5658}

@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+use sqlx::SqliteConnection;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -101,31 +102,7 @@ impl SqliteStore {
 
     /// Insert a claim. Caller owns identity and timestamps.
     pub async fn insert_claim(&self, c: &Claim) -> Result<(), Error> {
-        let read_set = serde_json::to_string(&c.read_set).unwrap_or_else(|_| "[]".to_string());
-        sqlx::query(
-            r#"INSERT INTO claims
-               (id, repo_id, kind, subject_type, subject_id, text, polarity,
-                evidence_grade, read_set, valid_from, valid_to, ingested_at,
-                source_time, confidence)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-        )
-        .bind(c.id.to_string())
-        .bind(c.repo_id.to_string())
-        .bind(c.kind.as_str())
-        .bind(&c.subject_type)
-        .bind(c.subject_id.to_string())
-        .bind(&c.text)
-        .bind(c.polarity.map(|p| p.as_str()))
-        .bind(c.evidence_grade.as_str())
-        .bind(read_set)
-        .bind(&c.valid_from)
-        .bind(&c.valid_to)
-        .bind(&c.ingested_at)
-        .bind(&c.source_time)
-        .bind(c.confidence)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_claim_on(&mut *self.pool.acquire().await?, c).await
     }
 
     /// Open claims for a subject record.
@@ -134,15 +111,7 @@ impl SqliteStore {
         subject_type: &str,
         subject_id: Uuid,
     ) -> Result<Vec<Claim>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT * FROM claims
-               WHERE subject_type = ? AND subject_id = ? AND valid_to IS NULL"#,
-        )
-        .bind(subject_type)
-        .bind(subject_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(row_to_claim).collect()
+        claims_for_subject_on(&mut *self.pool.acquire().await?, subject_type, subject_id).await
     }
 
     /// Open claims whose subject id is in the given set. Empty input → empty out.
@@ -266,25 +235,6 @@ impl SqliteStore {
         })
     }
 
-    /// Close every open claim for a subject (retraction cascade).
-    pub async fn close_claims_for_subject(
-        &self,
-        subject_type: &str,
-        subject_id: Uuid,
-        valid_to: &str,
-    ) -> Result<u64, Error> {
-        let res = sqlx::query(
-            r#"UPDATE claims SET valid_to = ?
-               WHERE subject_type = ? AND subject_id = ? AND valid_to IS NULL"#,
-        )
-        .bind(valid_to)
-        .bind(subject_type)
-        .bind(subject_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     // -----------------------------------------------------------------------
     // Evidence anchors
     // -----------------------------------------------------------------------
@@ -292,29 +242,7 @@ impl SqliteStore {
     /// Insert an anchor. Idempotent on
     /// `(claim_id, source_kind, source_uri, subpath, content_hash)`.
     pub async fn insert_evidence_anchor(&self, a: &EvidenceAnchor) -> Result<(), Error> {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO evidence_anchors
-               (id, repo_id, claim_id, source_kind, source_uri, subpath, locator,
-                anchored_text, content_hash, context_hash, alias_of, ingested_at,
-                source_time)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-        )
-        .bind(a.id.to_string())
-        .bind(a.repo_id.to_string())
-        .bind(a.claim_id.to_string())
-        .bind(a.identity.source_kind.as_str())
-        .bind(&a.identity.source_uri)
-        .bind(&a.identity.subpath)
-        .bind(locator_to_json(&a.locator))
-        .bind(&a.anchored_text)
-        .bind(&a.content_hash)
-        .bind(&a.context_hash)
-        .bind(&a.alias_of)
-        .bind(&a.ingested_at)
-        .bind(&a.source_time)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_evidence_anchor_on(&mut *self.pool.acquire().await?, a).await
     }
 
     /// Anchors for one claim.
@@ -323,26 +251,6 @@ impl SqliteStore {
             .bind(claim_id.to_string())
             .fetch_all(&self.pool)
             .await?;
-        rows.iter().map(row_to_anchor).collect()
-    }
-
-    /// Every anchor for a repository whose owning claim is still open, capped at
-    /// `limit`. Used to warm the verification cache after re-ingest.
-    pub async fn open_anchors_for_repo(
-        &self,
-        repo_id: Uuid,
-        limit: i64,
-    ) -> Result<Vec<EvidenceAnchor>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT a.* FROM evidence_anchors a
-               JOIN claims c ON c.id = a.claim_id
-               WHERE a.repo_id = ? AND c.valid_to IS NULL
-               LIMIT ?"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
         rows.iter().map(row_to_anchor).collect()
     }
 
@@ -391,7 +299,7 @@ impl SqliteStore {
         .bind(v.relocated_locator.as_ref().map(locator_to_json))
         .bind(v.similarity)
         .bind(&v.detail)
-        .execute(&self.pool)
+        .execute(self.observations.as_ref().unwrap_or(&self.pool))
         .await?;
         Ok(())
     }
@@ -400,15 +308,13 @@ impl SqliteStore {
     pub async fn latest_verification(
         &self,
         anchor_id: Uuid,
-        repo_commit: &str,
     ) -> Result<Option<AnchorVerification>, Error> {
         let row = sqlx::query(
             r#"SELECT * FROM evidence_verifications
-               WHERE anchor_id = ? AND repo_commit = ?
+               WHERE anchor_id = ?
                ORDER BY checked_at DESC LIMIT 1"#,
         )
         .bind(anchor_id.to_string())
-        .bind(repo_commit)
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(row_to_verification).transpose()
@@ -522,57 +428,80 @@ impl SqliteStore {
             })
             .collect())
     }
+}
 
-    // -----------------------------------------------------------------------
-    // Freshness manifest cache
-    // -----------------------------------------------------------------------
+pub(super) async fn claims_for_subject_on(
+    conn: &mut SqliteConnection,
+    subject_type: &str,
+    subject_id: Uuid,
+) -> Result<Vec<Claim>, Error> {
+    let rows = sqlx::query(
+        r#"SELECT * FROM claims
+           WHERE subject_type = ? AND subject_id = ? AND valid_to IS NULL"#,
+    )
+    .bind(subject_type)
+    .bind(subject_id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter().map(row_to_claim).collect()
+}
 
-    /// Cache a computed manifest payload for a view at a commit.
-    pub async fn store_freshness_manifest(
-        &self,
-        repo_id: Uuid,
-        tool: &str,
-        view_hash: &str,
-        repo_commit: &str,
-        evaluated_at: &str,
-        payload: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            r#"INSERT INTO freshness_manifests
-               (id, repo_id, tool, view_hash, repo_commit, evaluated_at, payload)
-               VALUES (?, ?, ?, ?, ?, ?, ?)"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(repo_id.to_string())
-        .bind(tool)
-        .bind(view_hash)
-        .bind(repo_commit)
-        .bind(evaluated_at)
-        .bind(payload)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
+pub(super) async fn insert_claim_on(
+    conn: &mut SqliteConnection,
+    c: &Claim,
+) -> Result<(), Error> {
+    let read_set = serde_json::to_string(&c.read_set).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query(
+        r#"INSERT INTO claims
+           (id, repo_id, kind, subject_type, subject_id, text, polarity,
+            evidence_grade, read_set, valid_from, valid_to, ingested_at,
+            source_time, confidence)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+    )
+    .bind(c.id.to_string())
+    .bind(c.repo_id.to_string())
+    .bind(c.kind.as_str())
+    .bind(&c.subject_type)
+    .bind(c.subject_id.to_string())
+    .bind(&c.text)
+    .bind(c.polarity.map(|p| p.as_str()))
+    .bind(c.evidence_grade.as_str())
+    .bind(read_set)
+    .bind(&c.valid_from)
+    .bind(&c.valid_to)
+    .bind(&c.ingested_at)
+    .bind(&c.source_time)
+    .bind(c.confidence)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
 
-    /// Most recent cached manifest payload for a view at a commit.
-    pub async fn cached_freshness_manifest(
-        &self,
-        repo_id: Uuid,
-        tool: &str,
-        view_hash: &str,
-        repo_commit: &str,
-    ) -> Result<Option<String>, Error> {
-        let row = sqlx::query(
-            r#"SELECT payload FROM freshness_manifests
-               WHERE repo_id = ? AND tool = ? AND view_hash = ? AND repo_commit = ?
-               ORDER BY evaluated_at DESC LIMIT 1"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(tool)
-        .bind(view_hash)
-        .bind(repo_commit)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|r| r.get::<String, _>("payload")))
-    }
+pub(super) async fn insert_evidence_anchor_on(
+    conn: &mut SqliteConnection,
+    a: &EvidenceAnchor,
+) -> Result<(), Error> {
+    sqlx::query(
+        r#"INSERT OR IGNORE INTO evidence_anchors
+           (id, repo_id, claim_id, source_kind, source_uri, subpath, locator,
+            anchored_text, content_hash, context_hash, alias_of, ingested_at,
+            source_time)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+    )
+    .bind(a.id.to_string())
+    .bind(a.repo_id.to_string())
+    .bind(a.claim_id.to_string())
+    .bind(a.identity.source_kind.as_str())
+    .bind(&a.identity.source_uri)
+    .bind(&a.identity.subpath)
+    .bind(locator_to_json(&a.locator))
+    .bind(&a.anchored_text)
+    .bind(&a.content_hash)
+    .bind(&a.context_hash)
+    .bind(&a.alias_of)
+    .bind(&a.ingested_at)
+    .bind(&a.source_time)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }

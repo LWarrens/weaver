@@ -102,7 +102,7 @@ pub async fn run(
         field: "repo_path",
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     let now = Utc::now().to_rfc3339();
     let valid_at = params.valid_at.as_deref();
@@ -150,7 +150,7 @@ pub async fn run(
     }
 
     // --- 2. Contradictory constraints -------------------------------------
-    let constraints = store.find_constraints_for_decisions(&decision_ids).await?;
+    let constraints = store.find_constraints_for_decisions(&decision_ids, valid_at).await?;
     let mut contradictory = 0usize;
     if constraints.len() > MAX_PAIRWISE_CONSTRAINTS {
         warnings.push(format!(
@@ -252,13 +252,14 @@ pub async fn run(
     }
 
     // --- 3. Supersession inconsistencies ----------------------------------
-    let pairs = store.supersession_pairs_with_status(repo.id).await?;
+    let adrs = store.list_current_adrs(repo.id).await?;
+    let pairs = crate::domain::entities::supersession_pairs(&adrs);
     let pair_set: HashSet<(&str, &str)> = pairs
         .iter()
         .map(|p| (p.0.as_str(), p.1.as_str()))
         .collect();
     let mut supersession = 0usize;
-    for (superseder, superseded, status, valid_to) in &pairs {
+    for (superseder, superseded) in &pairs {
         if pair_set.contains(&(superseded.as_str(), superseder.as_str()))
             && superseder.as_str() < superseded.as_str()
         {
@@ -273,14 +274,15 @@ pub async fn run(
             }));
             supersession += 1;
         }
-        if valid_to.is_none() {
+        let status = adrs.iter().find(|a| &a.adr_id == superseded).map(|a| a.status.clone());
+        if let Some(status) = status.filter(|s| *s != crate::domain::entities::AdrStatus::Superseded) {
             conflicts.push(json!({
                 "kind": "superseded_but_active",
                 "confidence": 0.8,
                 "adr_ids": [superseder, superseded],
                 "explanation": format!(
-                    "{} is superseded by {} but is still open (status '{}'); re-run sync_adrs_from_git or retract it",
-                    superseded, superseder, status
+                    "{} is superseded by {} but its own status is still '{}'; update the ADR's status",
+                    superseded, superseder, status.as_str()
                 ),
             }));
             supersession += 1;
@@ -318,7 +320,6 @@ pub async fn run(
         valid_at: params.valid_at.clone(),
         ingested_at: Some(now),
     };
-    resp.confidence = 1.0;
     Ok(resp)
 }
 

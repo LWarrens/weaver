@@ -6,8 +6,9 @@ use chrono::Utc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::domain::entities::{ArchResponse, TemporalContext, TemporalMode};
+use crate::domain::entities::{ArchResponse, TemporalContext};
 use crate::error::Error;
+use crate::storage::sqlite::symbol_files;
 use crate::storage::SqliteStore;
 
 // ---------------------------------------------------------------------------
@@ -15,23 +16,27 @@ use crate::storage::SqliteStore;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FindDecisionsForCodeParams {
     /// Absolute path to the git repository root.
     pub repo_path: String,
     /// The code entity to resolve. Provide at least one field.
     pub target: Target,
-    /// ISO-8601 timestamp to query as-of. Defaults to current time if omitted.
+    /// Belief time (ISO-8601): answer with what Weaver held at this instant.
+    /// Defaults to what it holds now.
     #[serde(default)]
-    pub valid_at: Option<String>,
-    /// Which timeline valid_at applies to. Defaults to event time.
+    pub known_at: Option<String>,
+    /// Effective time (ISO-8601): only decisions in effect by this instant,
+    /// going by the ADR's date or the episode's occurrence time. Independent of
+    /// `known_at`. Omit to include decisions whatever their date.
     #[serde(default)]
-    pub temporal_mode: TemporalMode,
+    pub effective_at: Option<String>,
     /// Return full decision and constraint text. Defaults to false: text is
     /// truncated to a 280-char snippet. Set true when you need the full ADR body.
     #[serde(default)]
     pub include_full_text: bool,
     /// Freshness verification mode for the evidence behind the returned
-    /// decisions: `cached` (default), `fresh`, `skip`, or `strict`.
+    /// decisions: `fresh` (default), `skip`, or `strict`.
     #[serde(default)]
     pub verify: Option<String>,
 }
@@ -50,6 +55,13 @@ pub struct Target {
     /// Service name (Phase 2).
     #[serde(default)]
     pub service: Option<String>,
+    /// Cargo package name, as recorded by `sync_build_graph`: the decisions
+    /// linked to any file the package owns.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// With `package`: also the packages it depends on, directly or not.
+    #[serde(default)]
+    pub with_dependencies: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -67,10 +79,11 @@ pub async fn run(
         && params.target.symbol.is_none()
         && params.target.module.is_none()
         && params.target.service.is_none()
+        && params.target.package.is_none()
     {
         return Err(Error::InvalidInput {
             field: "target",
-            reason: "at least one of file, symbol, module, or service must be provided".to_string(),
+            reason: "at least one of file, symbol, module, service, or package must be provided".to_string(),
         });
     }
 
@@ -88,26 +101,22 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    // Validate valid_at is parseable ISO-8601 if provided
-    if let Some(ref ts) = params.valid_at {
-        chrono::DateTime::parse_from_rfc3339(ts).map_err(|_| Error::InvalidInput {
-            field: "valid_at",
-            reason: format!("not a valid ISO-8601 timestamp: {}", ts),
-        })?;
-    }
+    // Stored belief times are UTC; compare in the same form.
+    let known_at = instant("known_at", params.known_at.as_deref())?;
+    let effective_at = instant("effective_at", params.effective_at.as_deref())?;
 
     // --- Resolve repository -------------------------------------------------
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
-    let valid_at = params.valid_at.as_deref();
+    let (known_at, effective_at) = (known_at.as_deref(), effective_at.as_deref());
     let mut response = ArchResponse::empty();
     response.temporal_context = TemporalContext {
-        valid_at: params.valid_at.clone(),
+        valid_at: params.known_at.clone(),
         ingested_at: Some(now.clone()),
     };
     let mut warnings: Vec<String> = vec![];
 
-    if let Some(w) = crate::tools::freshness::stale_index_warning(&store, repo.id, &repo_path).await {
+    if let Some(w) = crate::tools::freshness::stale_index_warning(store, repo.id, &repo_path).await {
         warnings.push(w);
     }
 
@@ -132,7 +141,7 @@ pub async fn run(
             .replace('\\', "/");
 
         let decisions = store
-            .find_decisions_for_file(repo.id, &rel, valid_at, params.temporal_mode)
+            .find_decisions_for_file(repo.id, &rel, known_at, effective_at)
             .await?;
 
         if decisions.is_empty() {
@@ -143,7 +152,9 @@ pub async fn run(
         }
 
         let decision_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
-        let constraints = store.find_constraints_for_decisions(&decision_ids).await?;
+        let constraints = store
+            .find_constraints_for_decisions(&decision_ids, known_at)
+            .await?;
 
         // Build a summary answer
         if !decisions.is_empty() {
@@ -154,14 +165,6 @@ pub async fn run(
             ));
         }
 
-        // Confidence is the minimum across all returned decisions
-        response.confidence = decisions
-            .iter()
-            .map(|d| d.confidence)
-            .fold(f64::INFINITY, f64::min);
-        if response.confidence == f64::INFINITY {
-            response.confidence = 0.0;
-        }
 
         response.decisions = decisions;
         response.constraints = constraints;
@@ -193,9 +196,7 @@ pub async fn run(
 
     // --- Phase 2: symbol-level lookup ----------------------------------------
     if let Some(ref symbol) = params.target.symbol {
-        let files = store
-            .find_files_with_symbol(repo.id, symbol, valid_at)
-            .await?;
+        let files = symbol_files(&store.symbols_named(repo.id, symbol, known_at).await?);
 
         if files.is_empty() {
             warnings.push(format!(
@@ -203,29 +204,7 @@ pub async fn run(
                 symbol
             ));
         } else {
-            let mut seen: HashSet<String> =
-                response.decisions.iter().map(|d| d.id.clone()).collect();
-
-            for file_path in &files {
-                let file_decisions = store
-                    .find_decisions_for_file(repo.id, file_path, valid_at, params.temporal_mode)
-                    .await?;
-
-                let new_decisions: Vec<_> = file_decisions
-                    .into_iter()
-                    .filter(|d| seen.insert(d.id.clone()))
-                    .collect();
-
-                if !new_decisions.is_empty() {
-                    let constraint_ids: Vec<String> =
-                        new_decisions.iter().map(|d| d.id.clone()).collect();
-                    let new_constraints = store
-                        .find_constraints_for_decisions(&constraint_ids)
-                        .await?;
-                    response.constraints.extend(new_constraints);
-                    response.decisions.extend(new_decisions);
-                }
-            }
+            add_decisions_of_files(store, repo.id, &files, known_at, effective_at, &mut response).await?;
 
             if !response.decisions.is_empty() {
                 let answer = format!(
@@ -238,20 +217,39 @@ pub async fn run(
                     Some(prev) => format!("{} {}", prev, answer),
                     None => answer,
                 });
-                response.confidence = response
-                    .decisions
-                    .iter()
-                    .map(|d| d.confidence)
-                    .fold(f64::INFINITY, f64::min);
-                if response.confidence == f64::INFINITY {
-                    response.confidence = 0.0;
-                }
             } else {
                 warnings.push(format!(
                     "symbol '{}' found in {} file(s) but no decisions are linked to those files",
                     symbol,
                     files.len()
                 ));
+            }
+        }
+    }
+
+    // --- Package: every file the build says the package owns ----------------
+    if let Some(ref package) = params.target.package {
+        match store.package_files(repo.id, package, params.target.with_dependencies).await? {
+            None => warnings.push(format!(
+                "package '{package}' is not in the recorded build graph — run sync_build_graph, and check the name"
+            )),
+            Some((names, files)) => {
+                let before = response.decisions.len();
+                add_decisions_of_files(store, repo.id, &files, known_at, effective_at, &mut response).await?;
+                let found = response.decisions.len() - before;
+                let note = format!(
+                    "{found} decision(s) linked to {} file(s) of package {}.",
+                    files.len(),
+                    names.join(", ")
+                );
+                if found == 0 {
+                    warnings.push(format!("no decisions are linked to the files of package {}", names.join(", ")));
+                } else {
+                    response.answer = Some(match response.answer.take() {
+                        Some(prev) => format!("{prev} {note}"),
+                        None => note,
+                    });
+                }
             }
         }
     }
@@ -291,12 +289,12 @@ pub async fn run(
         }
         let entity_ids: Vec<String> = entities.iter().map(|e| e.id.to_string()).collect();
         let mut decision_ids = store
-            .decision_ids_mentioning_entities(&entity_ids, valid_at)
+            .decision_ids_mentioning_entities(&entity_ids, known_at)
             .await?;
         let via_entity = decision_ids.len();
 
         if kind == "module" {
-            decision_ids.extend(store.decision_ids_linked_under_path_segment(name).await?);
+            decision_ids.extend(store.decision_ids_linked_under_path_segment(name, known_at).await?);
         }
         decision_ids.sort_unstable();
         decision_ids.dedup();
@@ -316,7 +314,7 @@ pub async fn run(
         }
 
         let found = store
-            .find_decisions_by_ids(repo.id, &decision_ids, valid_at, 0.0)
+            .find_decisions_by_ids(repo.id, &decision_ids, known_at, effective_at, 0.0)
             .await?;
         let mut seen: HashSet<String> = response.decisions.iter().map(|d| d.id.clone()).collect();
         let new_decisions: Vec<_> = found
@@ -328,7 +326,7 @@ pub async fn run(
             let ids: Vec<String> = new_decisions.iter().map(|d| d.id.clone()).collect();
             response
                 .constraints
-                .extend(store.find_constraints_for_decisions(&ids).await?);
+                .extend(store.find_constraints_for_decisions(&ids, known_at).await?);
             let note = format!(
                 "Found {} decision(s) linked to {} '{}'{}.",
                 new_decisions.len(),
@@ -350,14 +348,6 @@ pub async fn run(
         }
     }
 
-    // Recompute confidence as the minimum across all returned decisions.
-    if !response.decisions.is_empty() {
-        response.confidence = response
-            .decisions
-            .iter()
-            .map(|d| d.confidence)
-            .fold(f64::INFINITY, f64::min);
-    }
 
     response.warnings = warnings;
 
@@ -365,26 +355,29 @@ pub async fn run(
         crate::tools::architecture_query::truncate_response_text(&mut response);
     }
 
-    let view_key = format!(
-        "{}|{}|{}|{}|{}",
-        params.target.file.as_deref().unwrap_or(""),
-        params.target.symbol.as_deref().unwrap_or(""),
-        params.target.module.as_deref().unwrap_or(""),
-        params.target.service.as_deref().unwrap_or(""),
-        params.valid_at.as_deref().unwrap_or(""),
-    );
     crate::tools::freshness::attach_manifest(
-        &store,
+        store,
         repo.id,
         &repo_path,
-        "find_decisions_for_code",
-        &view_key,
         &mut response,
         crate::tools::freshness::VerifyMode::parse(params.verify.as_deref()),
     )
     .await?;
 
     Ok(response)
+}
+
+fn instant(field: &'static str, value: Option<&str>) -> Result<Option<String>, Error> {
+    value
+        .map(|ts| {
+            chrono::DateTime::parse_from_rfc3339(ts)
+                .map(|t| t.with_timezone(&Utc).to_rfc3339())
+                .map_err(|_| Error::InvalidInput {
+                    field,
+                    reason: format!("not a valid ISO-8601 timestamp: {ts}"),
+                })
+        })
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------
@@ -497,11 +490,40 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Add the decisions linked to any of `files`, and their constraints, once each.
+async fn add_decisions_of_files(
+    store: &Arc<SqliteStore>,
+    repo_id: uuid::Uuid,
+    files: &[String],
+    known_at: Option<&str>,
+    effective_at: Option<&str>,
+    response: &mut ArchResponse,
+) -> Result<(), Error> {
+    let mut seen: HashSet<String> = response.decisions.iter().map(|d| d.id.clone()).collect();
+    for file_path in files {
+        let found: Vec<_> = store
+            .find_decisions_for_file(repo_id, file_path, known_at, effective_at)
+            .await?
+            .into_iter()
+            .filter(|d| seen.insert(d.id.clone()))
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = found.iter().map(|d| d.id.clone()).collect();
+        response
+            .constraints
+            .extend(store.find_constraints_for_decisions(&ids, known_at).await?);
+        response.decisions.extend(found);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::SqliteStore;
-    use crate::tools::record_episode::{self, EpisodeDecision, RecordDecisionEpisodeParams};
+    use crate::tools::record_episode::{self, EpisodeDecision, RecordObservationParams};
     use crate::tools::sync_adrs::{self, SyncAdrsFromGitParams};
 
     async fn test_store() -> Arc<SqliteStore> {
@@ -516,8 +538,8 @@ mod tests {
         FindDecisionsForCodeParams {
             repo_path: repo_path.to_string(),
             target,
-            valid_at: None,
-            temporal_mode: Default::default(),
+            known_at: None,
+            effective_at: None,
             include_full_text: false,
                 verify: None,
         }
@@ -531,7 +553,7 @@ mod tests {
 
         record_episode::run(
             &store,
-            RecordDecisionEpisodeParams {
+            RecordObservationParams {
                 repo_path: repo_path.clone(),
                 source: "meeting:billing".to_string(),
                 source_uri: None,
@@ -544,7 +566,6 @@ mod tests {
                     affected_files: vec![],
                     entities: vec!["billing".to_string()],
                 }]),
-                dedup_threshold: None,
             },
         )
         .await
@@ -559,6 +580,8 @@ mod tests {
                     symbol: None,
                     module: None,
                     service: Some("Billing".to_string()),
+                    package: None,
+                    with_dependencies: false,
                 },
             ),
         )
@@ -604,6 +627,8 @@ mod tests {
                     symbol: None,
                     module: Some("storage".to_string()),
                     service: None,
+                    package: None,
+                    with_dependencies: false,
                 },
             ),
         )
@@ -636,7 +661,7 @@ mod tests {
     async fn record_billing_episode(store: &Arc<SqliteStore>, repo_path: &str, entity: &str) {
         record_episode::run(
             store,
-            RecordDecisionEpisodeParams {
+            RecordObservationParams {
                 repo_path: repo_path.to_string(),
                 source: "meeting:billing".to_string(),
                 source_uri: None,
@@ -649,7 +674,6 @@ mod tests {
                     affected_files: vec![],
                     entities: vec![entity.to_string()],
                 }]),
-                dedup_threshold: None,
             },
         )
         .await
@@ -662,6 +686,8 @@ mod tests {
             symbol: None,
             module: None,
             service: Some(name.to_string()),
+            package: None,
+            with_dependencies: false,
         }
     }
 
@@ -711,6 +737,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo_path = dir.path().to_str().unwrap().to_string();
 
+        // An empty repository that has been registered, as any ingest does.
+
+        store
+
+            .upsert_repository(&dunce::canonicalize(&repo_path).unwrap().to_string_lossy(), None)
+
+            .await
+
+            .unwrap();
+
         let resp = run(
             &store,
             params(
@@ -720,6 +756,8 @@ mod tests {
                     symbol: None,
                     module: Some("nonexistent".to_string()),
                     service: None,
+                    package: None,
+                    with_dependencies: false,
                 },
             ),
         )

@@ -1,4 +1,5 @@
 *
+!.agents/weaver/SKILL.md
 !migrations/
 !migrations/**
 !src/
@@ -6,3 +7,5 @@
 !README.md
 !TECHNICAL_BEHAVIOR.md
 !Cargo.toml
+!docs/adr/
+!docs/adr/**

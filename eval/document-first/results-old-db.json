@@ -1,0 +1,90 @@
+{
+ "label": "old Weaver DB (1 episode, 2 decisions) with the fix",
+ "rows": [
+  {
+   "item": "N1 qualify never exclude",
+   "decision_hit": true,
+   "passage_hit": true,
+   "bytes": 3491,
+   "passages": 1,
+   "passage_bytes": 794
+  },
+  {
+   "item": "N2 why absence is not evidence",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4363,
+   "passages": 2,
+   "passage_bytes": 1403
+  },
+  {
+   "item": "N3a rejected: exclusion where safe",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4202,
+   "passages": 2,
+   "passage_bytes": 1246
+  },
+  {
+   "item": "N3b rejected: manifest epoch",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 3271,
+   "passages": 1,
+   "passage_bytes": 609
+  },
+  {
+   "item": "N3c rejected: generic provider",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 3289,
+   "passages": 1,
+   "passage_bytes": 609
+  },
+  {
+   "item": "N4 observations kept as made",
+   "decision_hit": true,
+   "passage_hit": true,
+   "bytes": 5142,
+   "passages": 3,
+   "passage_bytes": 1883
+  },
+  {
+   "item": "N5 bazel capture invariants",
+   "decision_hit": true,
+   "passage_hit": true,
+   "bytes": 5748,
+   "passages": 3,
+   "passage_bytes": 2455
+  },
+  {
+   "item": "N6 no earlier topology",
+   "decision_hit": true,
+   "passage_hit": true,
+   "bytes": 5854,
+   "passages": 3,
+   "passage_bytes": 2612
+  },
+  {
+   "item": "N7 maintainer preferences",
+   "decision_hit": true,
+   "passage_hit": true,
+   "bytes": 3008,
+   "passages": 1,
+   "passage_bytes": 1181
+  },
+  {
+   "item": "N8 sandbox bazel caveat",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 3847,
+   "passages": 1,
+   "passage_bytes": 1181
+  }
+ ],
+ "found_by_decisions": 5,
+ "found_by_passages": 10,
+ "found_by_either": 10,
+ "of": 10,
+ "mean_bytes": 4221
+}

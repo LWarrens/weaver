@@ -3,7 +3,7 @@
     use super::*;
     use crate::domain::entities::{
         AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-        DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+        DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
     };
 
     async fn test_store() -> SqliteStore {
@@ -44,44 +44,45 @@
         assert!(symbol_columns.contains(&"end_line".to_string()));
     }
 
+    fn symbol(name: &str, line: usize, end_line: usize) -> crate::adapters::symbols::Symbol {
+        crate::adapters::symbols::Symbol {
+            name: name.to_string(),
+            kind: "function".to_string(),
+            start_line: line,
+            end_line,
+            signature: None,
+            return_type: None,
+            visibility: None,
+            is_async: false,
+            complexity: None,
+            decorators: vec![],
+        }
+    }
+
+    fn file(path: &str, symbols: Vec<crate::adapters::symbols::Symbol>) -> FileObservation {
+        FileObservation {
+            path: path.to_string(),
+            content_hash: format!("hash-of-{path}"),
+            symbols,
+            refs: vec![],
+            bindings: vec![],
+            routes: vec![],
+        }
+    }
+
     #[tokio::test]
-    async fn insert_symbol_persists_end_line() {
+    async fn record_file_version_persists_end_line() {
         let store = test_store().await;
         let repo = store
             .upsert_repository("C:/repo/symbol-spans", None)
             .await
             .expect("repo");
-        let file_id = store
-            .upsert_file(
-                repo.id,
-                "src/lib.rs",
-                "2026-05-05T09:00:00Z",
-                "2026-05-05T09:00:00Z",
-            )
-            .await
-            .expect("file");
-
         store
-            .insert_symbol(
-                file_id,
-                "multi_line",
-                "function",
-                10,
-                14,
-                "2026-05-05T09:00:00Z",
-                "2026-05-05T09:00:00Z",
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-            )
+            .record_file_version(repo.id, &file("src/lib.rs", vec![symbol("multi_line", 10, 14)]), "2026-05-05T09:00:00Z")
             .await
-            .expect("symbol");
+            .expect("file version");
 
-        let row = sqlx::query("SELECT line, end_line FROM symbols WHERE file_id = ? AND name = ?")
-            .bind(file_id.to_string())
+        let row = sqlx::query("SELECT line, end_line FROM symbols WHERE name = ?")
             .bind("multi_line")
             .fetch_one(&store.pool)
             .await
@@ -97,79 +98,34 @@
             .upsert_repository("C:/repo/symbol-snapshot", None)
             .await
             .expect("repo");
-        let source_file = store
-            .upsert_file(repo.id, "src/source.rs", now, now)
-            .await
-            .expect("source file");
-        let sink_file = store
-            .upsert_file(repo.id, "src/sink.rs", now, now)
+        let mut source = file("src/source.rs", vec![symbol("source", 1, 3)]);
+        source.refs.push(crate::adapters::edges::RawEdge {
+            from_name: "source".to_string(),
+            to_name: "sink".to_string(),
+            to_file: None,
+            edge_type: "calls",
+            recv: None,
+        });
+        store.record_file_version(repo.id, &source, now).await.expect("source file");
+        store
+            .record_file_version(repo.id, &file("src/sink.rs", vec![symbol("sink", 5, 7)]), now)
             .await
             .expect("sink file");
-
+        let obs = store.current_observations(repo.id).await.expect("observations");
+        let (edges, imports) = crate::domain::symbol_graph::derive(&obs);
         store
-            .insert_symbol(
-                source_file,
-                "source",
-                "function",
-                1,
-                3,
-                now,
-                now,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-            )
+            .reconcile_derived_graph(repo.id, &edges, &imports, now)
             .await
-            .expect("source symbol");
-        store
-            .insert_symbol(
-                sink_file,
-                "sink",
-                "function",
-                5,
-                7,
-                now,
-                now,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-            )
-            .await
-            .expect("sink symbol");
+            .expect("derived graph");
 
-        let source_id = store
-            .find_symbol_id_in_file(source_file, "source")
-            .await
-            .expect("source id")
-            .expect("source symbol id");
-        let sink_id = store
-            .find_symbol_id_in_file(sink_file, "sink")
-            .await
-            .expect("sink id")
-            .expect("sink symbol id");
-
-        store
-            .insert_symbol_edge(&SymbolEdge {
-                id: Uuid::new_v4(),
-                repo_id: repo.id,
-                from_id: source_id,
-                to_id: Some(sink_id),
-                to_name: Some("sink".to_string()),
-                edge_type: "calls".to_string(),
-                confidence: 0.95,
-                valid_from: now.to_string(),
-                resolution: "same-file".to_string(),
-            })
-            .await
-            .expect("symbol edge");
-
-        (repo.id, source_id.to_string(), sink_id.to_string())
+        let id_of = |name: &str| {
+            obs.symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.id.clone())
+                .expect("symbol")
+        };
+        (repo.id, id_of("source"), id_of("sink"))
     }
 
     #[tokio::test]
@@ -252,7 +208,6 @@
             "evidence_anchors",
             "evidence_verifications",
             "index_lanes",
-            "freshness_manifests",
         ] {
             let cols = column_names(&store, table).await;
             assert!(!cols.is_empty(), "{table} should exist after migrations");
@@ -361,7 +316,7 @@
             .expect("insert verification");
 
         let latest = store
-            .latest_verification(anchor.id, "9f1c2ab")
+            .latest_verification(anchor.id)
             .await
             .expect("latest verification")
             .expect("some verification");
@@ -369,7 +324,7 @@
         assert_eq!(latest.edit_class, EditClass::Deleted);
 
         store
-            .close_claims_for_subject("constraint", subject_id, now)
+            .close_constraint(&subject_id.to_string(), now)
             .await
             .expect("close claims");
         let after = store
@@ -409,6 +364,24 @@
         assert_eq!(lanes[0].last_ingested_commit.as_deref(), Some("bbb222"));
     }
 
+    async fn record_storage_episode(store: &SqliteStore, id: Uuid, repo_id: Uuid) {
+        store
+            .begin_episode(NewEpisode {
+                id,
+                repo_id,
+                source: "meeting:storage",
+                source_uri: None,
+                content: "Episode discussion",
+                occurred_at: "2026-05-05T09:00:00Z",
+                ingested_at: "2026-05-05T09:01:00Z",
+            })
+            .await
+            .expect("episode")
+            .commit()
+            .await
+            .expect("commit");
+    }
+
     #[tokio::test]
     async fn stores_episode_decision_without_adr_document() {
         let store = test_store().await;
@@ -418,18 +391,7 @@
             .expect("repo");
 
         let episode_id = Uuid::new_v4();
-        store
-            .insert_episode(
-                &episode_id,
-                repo.id,
-                "meeting:storage",
-                None,
-                "Episode discussion",
-                "2026-05-05T09:00:00Z",
-                "2026-05-05T09:01:00Z",
-            )
-            .await
-            .expect("episode");
+        record_storage_episode(&store, episode_id, repo.id).await;
 
         let decision = Decision {
             id: Uuid::new_v4(),
@@ -465,7 +427,7 @@
     }
 
     #[tokio::test]
-    async fn pull_requests_are_counted_and_backfilled_for_embeddings() {
+    async fn pull_requests_are_counted() {
         let store = test_store().await;
         let repo = store
             .upsert_repository("C:/repo/pr-status", None)
@@ -498,35 +460,10 @@
 
         let counts = store.index_status_counts(repo.id).await.expect("counts");
         assert_eq!(counts.prs_total, 3);
-        assert_eq!(counts.prs_embedded, 0);
         assert_eq!(
             counts.prs_last_ingested_at.as_deref(),
             Some("2026-05-05T09:01:00Z")
         );
-
-        let mut pending = store
-            .fetch_pull_requests_without_embeddings(repo.id)
-            .await
-            .expect("pending");
-        assert_eq!(pending.len(), 3);
-        pending.sort_by(|a, b| a.1.cmp(&b.1));
-        // Empty text is returned as-is; embed_all skips it rather than failing.
-        assert_eq!(pending[0].1, "");
-        assert_eq!(pending[1].1, "Adopt SQLite\nReplaces the file store.");
-        assert_eq!(pending[2].1, "Title only");
-
-        store
-            .update_pull_request_embedding(&pending[1].0, &[0u8; 8])
-            .await
-            .expect("embed");
-
-        let counts = store.index_status_counts(repo.id).await.expect("counts");
-        assert_eq!(counts.prs_embedded, 1);
-        let pending = store
-            .fetch_pull_requests_without_embeddings(repo.id)
-            .await
-            .expect("pending");
-        assert_eq!(pending.len(), 2);
     }
 
     #[tokio::test]
@@ -538,18 +475,7 @@
             .expect("repo");
 
         let episode_id = Uuid::new_v4();
-        store
-            .insert_episode(
-                &episode_id,
-                repo.id,
-                "meeting:storage",
-                None,
-                "Episode discussion",
-                "2026-05-05T09:00:00Z",
-                "2026-05-05T09:01:00Z",
-            )
-            .await
-            .expect("episode");
+        record_storage_episode(&store, episode_id, repo.id).await;
         let decision = Decision {
             id: Uuid::new_v4(),
             title: Some("Adopt SQLite".to_string()),
@@ -567,12 +493,16 @@
         store.insert_decision(&decision).await.expect("decision");
 
         store
-            .insert_commit(
+            .record_commit(
                 repo.id,
-                "abcdef0123456789",
-                Some("dev"),
-                Some("Merge pull request #42"),
-                "2026-05-05T10:00:00Z",
+                &super::CommitRecord {
+                    sha: "abcdef0123456789",
+                    author: Some("dev"),
+                    message: Some("Merge pull request #42"),
+                    source_time: "2026-05-05T10:00:00Z",
+                    files: &[],
+                    symbol_changes: Vec::new(),
+                },
                 "2026-05-05T10:01:00Z",
             )
             .await
@@ -623,9 +553,7 @@
                 "pr",
                 &pr_id,
                 0.95,
-                "2026-05-05T10:00:00Z",
                 "2026-05-05T10:01:00Z",
-                "git_history",
             )
             .await
             .expect("link");

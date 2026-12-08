@@ -10,115 +10,177 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-    DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+    DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
 };
 use crate::error::Error;
 
 use super::*;
+use crate::domain::relevance;
 
 impl SqliteStore {
     // -----------------------------------------------------------------------
     // Full-text search across decisions
     // -----------------------------------------------------------------------
 
-    /// Search decisions whose text or ADR title contains any of the query terms.
-    /// Terms are words (≥3 chars) extracted from `query`. Returns distinct decisions
-    /// ordered by confidence descending.
+    /// Decisions whose title, text or constraints are relevant to the words of
+    /// `query`, most relevant first (`domain::relevance`).
     pub async fn search_decisions(
         &self,
         repo_id: Uuid,
         query: &str,
         valid_at: Option<&str>,
     ) -> Result<Vec<DecisionSummary>, Error> {
-        self.search_decisions_ranked(repo_id, query, valid_at, 0.0)
-            .await
+        let scored = self
+            .score_decisions(repo_id, query, valid_at, 0.0, None)
+            .await?;
+        Ok(scored.into_iter().map(|(d, _)| d).collect())
     }
 
-    pub async fn search_decisions_ranked(
+    /// [`Self::search_decisions`] with each decision's relevance score. `exclude`
+    /// removes a decision before ranking: when its own text is the query it would
+    /// otherwise set the bar for every other result.
+    pub async fn score_decisions(
         &self,
         repo_id: Uuid,
         query: &str,
         valid_at: Option<&str>,
         min_confidence: f64,
-    ) -> Result<Vec<DecisionSummary>, Error> {
+        exclude: Option<&str>,
+    ) -> Result<Vec<(DecisionSummary, f64)>, Error> {
         let at = valid_at.unwrap_or("9999-12-31T23:59:59Z");
-
-        // Extract meaningful words from the query string
-        let terms: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.len() >= 3)
-            .map(|w| w.to_lowercase())
-            .collect();
-
-        if terms.is_empty() {
+        if relevance::query_terms(query).is_empty() {
             return Ok(vec![]);
         }
-
-        // Build a WHERE clause: (LOWER(d.text) LIKE ? OR LOWER(display title) LIKE ?) for each term
-        let term_clause = terms
-            .iter()
-            .map(|_| "(LOWER(d.text) LIKE ? OR LOWER(COALESCE(d.title, a.title, e.source)) LIKE ?)")
-            .collect::<Vec<_>>()
-            .join(" OR ");
-
-        let sql = format!(
-            r#"SELECT DISTINCT d.id, d.text, d.valid_from, d.valid_to, d.confidence,
+        let rows = sqlx::query(
+            r#"SELECT d.id, d.text, d.valid_from, d.valid_to, d.confidence,
                       COALESCE(a.adr_id, 'episode:' || e.id) AS adr_id,
                       d.episode_id,
                       COALESCE(d.title, a.title, e.source) AS title,
-                      COALESCE(a.status, 'episode') AS status
+                      COALESCE(a.status, 'episode') AS status,
+                      COALESCE((SELECT group_concat(c.text, ' ') FROM constraints c
+                                WHERE c.decision_id = d.id AND c.valid_from <= ?2
+                                  AND (c.valid_to IS NULL OR c.valid_to > ?2)), '') AS obligations
                FROM decisions d
                LEFT JOIN adr_documents a ON a.id = d.adr_id
                LEFT JOIN episodes e ON e.id = d.episode_id
-               WHERE (a.repo_id = ? OR e.repo_id = ?)
-                 AND d.valid_from <= ?
-                 AND (d.valid_to IS NULL OR d.valid_to > ?)
-                 AND d.confidence >= ?
-                 AND ({})
-               ORDER BY d.confidence DESC, title ASC"#,
-            term_clause
-        );
+               WHERE (a.repo_id = ?1 OR e.repo_id = ?1)
+                 AND d.valid_from <= ?2
+                 AND (d.valid_to IS NULL OR d.valid_to > ?2)
+                 AND d.confidence >= ?3
+                 AND d.id IS NOT ?4
+               ORDER BY title, d.id"#,
+        )
+        .bind(repo_id.to_string())
+        .bind(at)
+        .bind(min_confidence)
+        .bind(exclude)
+        .fetch_all(&self.pool)
+        .await?;
 
-        let mut q = sqlx::query(&sql);
-        let repo_id_str = repo_id.to_string();
-        q = q
-            .bind(&repo_id_str)
-            .bind(&repo_id_str)
-            .bind(at)
-            .bind(at)
-            .bind(min_confidence);
-        for term in &terms {
-            let like_term = format!("%{}%", term);
-            q = q.bind(like_term.clone()).bind(like_term);
-        }
-
-        let rows = q.fetch_all(&self.pool).await?;
-
-        let mut decisions = rows
+        let candidates: Vec<DecisionSummary> = rows.iter().map(decision_summary).collect();
+        let documents: Vec<relevance::Document<'_>> = candidates
             .iter()
-            .map(|r| DecisionSummary {
-                id: r.get("id"),
-                adr_id: r.get("adr_id"),
-                episode_id: r.get("episode_id"),
-                title: r.get("title"),
-                status: r.get("status"),
-                text: r.get("text"),
-                valid_from: r.get("valid_from"),
-                valid_to: r.get("valid_to"),
-                confidence: r.get("confidence"),
+            .zip(&rows)
+            .map(|(d, row)| relevance::Document {
+                title: &d.title,
+                body: format!("{} {}", d.text, row.get::<String, _>("obligations")),
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let mut scored: Vec<(DecisionSummary, f64)> = relevance::rank(query, &documents)
+            .into_iter()
+            .map(|(index, score)| (candidates[index].clone(), score))
+            .collect();
+        self.mark_superseded(repo_id, valid_at, None, scored.iter_mut().map(|s| &mut s.0))
+            .await?;
 
-        decisions.sort_by(|a, b| {
-            let b_score = term_frequency_score(b, &terms);
-            let a_score = term_frequency_score(a, &terms);
-            b_score
-                .cmp(&a_score)
-                .then_with(|| b.confidence.total_cmp(&a.confidence))
-                .then_with(|| a.title.cmp(&b.title))
-        });
+        Ok(scored)
+    }
 
-        Ok(decisions)
+    /// Passages of this repository's current episodes (observations recorded as text, with or
+    /// without decisions) that are relevant to `query`, best first, at most `limit`. The text is
+    /// quoted as recorded; nothing here is a decision. A passage whose episode owns retracted
+    /// decisions carries them, so a retraction is not lost behind the retrieved text.
+    pub async fn search_episode_passages(
+        &self,
+        repo_id: Uuid,
+        query: &str,
+        valid_at: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::domain::entities::EpisodePassage>, Error> {
+        use crate::domain::entities::{EpisodePassage, PassageRetraction};
+        use crate::domain::passages;
+        if relevance::query_terms(query).is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let at = valid_at.unwrap_or("9999-12-31T23:59:59Z");
+        let rows = sqlx::query(
+            r#"SELECT id, source, source_uri, content, occurred_at, ingested_at
+               FROM episodes
+               WHERE repo_id = ?1 AND ingested_at <= ?2 AND (valid_to IS NULL OR valid_to > ?2)
+               ORDER BY ingested_at, id"#,
+        )
+        .bind(repo_id.to_string())
+        .bind(at)
+        .fetch_all(&self.pool)
+        .await?;
+
+        // (episode row index, passage)
+        let mut all: Vec<(usize, passages::Passage)> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let content: String = row.get("content");
+            all.extend(passages::split(&content).into_iter().map(|p| (i, p)));
+        }
+        let documents: Vec<relevance::Document<'_>> = all
+            .iter()
+            .map(|(_, p)| relevance::Document {
+                title: p.heading.as_deref().unwrap_or(""),
+                body: p.text.clone(),
+            })
+            .collect();
+        let ranked = relevance::rank(query, &documents);
+
+        let mut out = Vec::new();
+        for (index, score) in ranked.into_iter().take(limit) {
+            let (row_index, passage) = &all[index];
+            let row = &rows[*row_index];
+            let episode_id: String = row.get("id");
+            let closed = sqlx::query(
+                r#"SELECT d.id, COALESCE(d.title, '') AS title, d.valid_to,
+                          (SELECT r.id FROM episodes r
+                            WHERE r.repo_id = ?1 AND r.source = 'retraction:decision:' || d.id
+                            ORDER BY r.ingested_at LIMIT 1) AS correction
+                   FROM decisions d
+                   WHERE d.episode_id = ?2 AND d.valid_to IS NOT NULL AND d.valid_to <= ?3
+                   ORDER BY d.valid_to, d.id"#,
+            )
+            .bind(repo_id.to_string())
+            .bind(&episode_id)
+            .bind(at)
+            .fetch_all(&self.pool)
+            .await?;
+            out.push(EpisodePassage {
+                episode_id,
+                source: row.get("source"),
+                source_uri: row.get("source_uri"),
+                occurred_at: row.get("occurred_at"),
+                ingested_at: row.get("ingested_at"),
+                heading: passage.heading.clone(),
+                start_line: passage.start_line,
+                end_line: passage.end_line,
+                text: passage.text.clone(),
+                score,
+                retractions: closed
+                    .iter()
+                    .map(|c| PassageRetraction {
+                        decision_id: c.get("id"),
+                        title: c.get("title"),
+                        closed_at: c.get("valid_to"),
+                        correction_episode_id: c.get("correction"),
+                    })
+                    .collect(),
+            });
+        }
+        Ok(out)
     }
 
     pub async fn graph_neighbor_decisions(
@@ -154,7 +216,7 @@ impl SqliteStore {
                 .join(",");
             let sql = format!(
                 r#"SELECT source_id, target_id
-                   FROM temporal_edges
+                   FROM graph_edges
                    WHERE edge_type IN ({})
                      AND source_type = 'decision'
                      AND target_type = 'decision'
@@ -190,16 +252,14 @@ impl SqliteStore {
             }
 
             // Commit-bridged hop: decisions evidenced by the same commit as a
-            // frontier decision (`evidences` Commit → Decision edges emitted by
-            // sync_commits_from_git) count as one-hop neighbours.
+            // frontier decision count as one-hop neighbours.
             let bridge_sql = format!(
                 r#"SELECT e2.target_id AS neighbour_id
-                   FROM temporal_edges e1
-                   JOIN temporal_edges e2
+                   FROM graph_edges e1
+                   JOIN graph_edges e2
                      ON e1.source_id = e2.source_id
-                   WHERE e1.edge_type = 'evidences' AND e2.edge_type = 'evidences'
+                   WHERE e1.edge_type = 'refers_to' AND e2.edge_type = 'refers_to'
                      AND e1.source_type = 'commit' AND e2.source_type = 'commit'
-                     AND e1.target_type = 'decision' AND e2.target_type = 'decision'
                      AND e1.valid_from <= ? AND (e1.valid_to IS NULL OR e1.valid_to > ?)
                      AND e2.valid_from <= ? AND (e2.valid_to IS NULL OR e2.valid_to > ?)
                      AND e1.target_id IN ({})
@@ -224,7 +284,7 @@ impl SqliteStore {
             frontier = next_frontier;
         }
 
-        self.find_decisions_by_ids(repo_id, &discovered, valid_at, min_confidence)
+        self.find_decisions_by_ids(repo_id, &discovered, valid_at, None, min_confidence)
             .await
     }
 
@@ -278,14 +338,15 @@ impl SqliteStore {
         &self,
         repo_id: Uuid,
         decision_ids: &[String],
-        valid_at: Option<&str>,
+        known_at: Option<&str>,
+        effective_at: Option<&str>,
         min_confidence: f64,
     ) -> Result<Vec<DecisionSummary>, Error> {
         if decision_ids.is_empty() {
             return Ok(vec![]);
         }
 
-        let at = valid_at.unwrap_or("9999-12-31T23:59:59Z");
+        let at = known_at.unwrap_or("9999-12-31T23:59:59Z");
         let placeholders = decision_ids
             .iter()
             .map(|_| "?")
@@ -304,7 +365,9 @@ impl SqliteStore {
                  AND (a.repo_id = ? OR e.repo_id = ?)
                  AND d.valid_from <= ?
                  AND (d.valid_to IS NULL OR d.valid_to > ?)
-                 AND d.confidence >= ?"#,
+                 AND d.confidence >= ?
+                 AND (? IS NULL
+                      OR julianday(COALESCE(a.effective_from, e.occurred_at, d.valid_from)) <= julianday(?))"#,
             placeholders
         );
 
@@ -319,22 +382,14 @@ impl SqliteStore {
             .bind(at)
             .bind(at)
             .bind(min_confidence)
+            .bind(effective_at)
+            .bind(effective_at)
             .fetch_all(&self.pool)
             .await?;
 
         let mut decisions = rows
             .iter()
-            .map(|r| DecisionSummary {
-                id: r.get("id"),
-                adr_id: r.get("adr_id"),
-                episode_id: r.get("episode_id"),
-                title: r.get("title"),
-                status: r.get("status"),
-                text: r.get("text"),
-                valid_from: r.get("valid_from"),
-                valid_to: r.get("valid_to"),
-                confidence: r.get("confidence"),
-            })
+            .map(decision_summary)
             .collect::<Vec<_>>();
 
         let positions = decision_ids
@@ -343,6 +398,8 @@ impl SqliteStore {
             .map(|(index, id)| (id.as_str(), index))
             .collect::<std::collections::HashMap<_, _>>();
         decisions.sort_by_key(|d| positions.get(d.id.as_str()).copied().unwrap_or(usize::MAX));
+        self.mark_superseded(repo_id, known_at, effective_at, &mut decisions)
+            .await?;
         Ok(decisions)
     }
 

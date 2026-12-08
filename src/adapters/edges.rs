@@ -812,7 +812,7 @@ fn collect_python_edges(
                 let (module_path, name) = match child.kind() {
                     "dotted_name" => {
                         let text = child.utf8_text(bytes).unwrap_or("").to_string();
-                        let name = text.split('.').last().unwrap_or(&text).to_string();
+                        let name = text.split('.').next_back().unwrap_or(&text).to_string();
                         (text.replace('.', "/"), name)
                     }
                     "aliased_import" => {
@@ -821,7 +821,7 @@ fn collect_python_edges(
                             .and_then(|n| n.utf8_text(bytes).ok())
                             .unwrap_or("")
                             .to_string();
-                        let name = text.split('.').last().unwrap_or(&text).to_string();
+                        let name = text.split('.').next_back().unwrap_or(&text).to_string();
                         (text.replace('.', "/"), name)
                     }
                     _ => continue,
@@ -854,7 +854,7 @@ fn collect_python_edges(
                         "dotted_name" => {
                             if let Ok(text) = child.utf8_text(bytes) {
                                 let name =
-                                    text.split('.').last().unwrap_or(text).to_string();
+                                    text.split('.').next_back().unwrap_or(text).to_string();
                                 if !name.is_empty() {
                                     out.edges.push(RawEdge {
                                         from_name: "__module__".to_string(),
@@ -870,7 +870,7 @@ fn collect_python_edges(
                             if let Some(orig) = child.child_by_field_name("name") {
                                 if let Ok(text) = orig.utf8_text(bytes) {
                                     let name =
-                                        text.split('.').last().unwrap_or(text).to_string();
+                                        text.split('.').next_back().unwrap_or(text).to_string();
                                     if !name.is_empty() {
                                         out.edges.push(RawEdge {
                                             from_name: "__module__".to_string(),
@@ -972,7 +972,7 @@ fn collect_python_edges(
                     let mut cursor = bases.walk();
                     for base in bases.named_children(&mut cursor) {
                         if let Ok(text) = base.utf8_text(bytes) {
-                            let name = text.split('.').last().unwrap_or(text).to_string();
+                            let name = text.split('.').next_back().unwrap_or(text).to_string();
                             if !name.is_empty() && name != cname.as_str() {
                                 out.edges.push(RawEdge {
                                     from_name: cname.clone(),
@@ -1134,7 +1134,7 @@ fn go_emit_import_spec(spec: tree_sitter::Node, bytes: &[u8], out: &mut FileEdge
                 return;
             }
             // Use the last path segment as the package name (the importable name)
-            let pkg_name = path.split('/').last().unwrap_or(path).to_string();
+            let pkg_name = path.split('/').next_back().unwrap_or(path).to_string();
             // Check for an explicit alias (e.g. `import alias "pkg"`)
             let alias = spec
                 .child_by_field_name("name")
@@ -1216,7 +1216,7 @@ fn collect_java_edges(
                 if let Ok(text) = name_node.utf8_text(bytes) {
                     let text = text.trim_end_matches(';').trim();
                     if !text.is_empty() {
-                        let class_name = text.split('.').last().unwrap_or(text).to_string();
+                        let class_name = text.split('.').next_back().unwrap_or(text).to_string();
                         let file_path = text.replace('.', "/");
                         out.edges.push(RawEdge {
                             from_name: "__module__".to_string(),

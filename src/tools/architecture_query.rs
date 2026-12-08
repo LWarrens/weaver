@@ -4,9 +4,12 @@ use chrono::Utc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::domain::entities::{ArchResponse, TemporalContext};
+use crate::domain::entities::{
+    ArchResponse, ConstraintSummary, DecisionSummary, RetrievalCandidate, RetrievalTrace, TemporalContext,
+};
 use crate::embeddings::provider_from_env;
 use crate::error::Error;
+use crate::domain::relevance::{self, query_terms};
 use crate::storage::SqliteStore;
 
 // ---------------------------------------------------------------------------
@@ -36,9 +39,13 @@ pub struct ArchQueryParams {
     #[serde(default)]
     pub include_full_text: bool,
     /// Freshness verification mode for the evidence behind the returned
-    /// decisions: `cached` (default), `fresh`, `skip`, or `strict`.
+    /// decisions: `fresh` (default), `skip`, or `strict`.
     #[serde(default)]
     pub verify: Option<String>,
+    /// Also return `retrieval`: the keyword terms, graph seeds and each
+    /// candidate's keyword, semantic and graph rank with its fused score.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -78,7 +85,7 @@ pub async fn run(store: &Arc<SqliteStore>, params: ArchQueryParams) -> Result<Ar
     }
 
     let valid_at = params.valid_at.as_deref();
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     let mut response = ArchResponse::empty();
     response.temporal_context = TemporalContext {
@@ -86,7 +93,7 @@ pub async fn run(store: &Arc<SqliteStore>, params: ArchQueryParams) -> Result<Ar
         ingested_at: Some(now.clone()),
     };
 
-    if let Some(w) = crate::tools::freshness::stale_index_warning(&store, repo.id, &repo_path).await {
+    if let Some(w) = crate::tools::freshness::stale_index_warning(store, repo.id, &repo_path).await {
         response.warnings.push(w);
     }
 
@@ -95,14 +102,31 @@ pub async fn run(store: &Arc<SqliteStore>, params: ArchQueryParams) -> Result<Ar
     let min_confidence = params.min_confidence.clamp(0.0, 1.0);
 
     // --- Search -------------------------------------------------------------
-    let keyword_decisions = store
-        .search_decisions_ranked(repo.id, &params.query, valid_at, min_confidence)
-        .await?;
+    let keyword_decisions: Vec<DecisionSummary> = store
+        .score_decisions(repo.id, &params.query, valid_at, min_confidence, None)
+        .await?
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect();
 
-    let query_embedding: Option<Vec<f32>> = if let Some(provider) = provider_from_env() {
-        provider.embed_chunked(&params.query, 512).await.ok()
-    } else {
-        None
+    let query_embedding: Option<Vec<f32>> = match provider_from_env() {
+        None => {
+            response.warnings.push(
+                "Semantic retrieval skipped: no embedding provider is configured \
+                 (WEAVER_EMBEDDING_PROVIDER)."
+                    .to_string(),
+            );
+            None
+        }
+        Some(provider) => match provider.embed_chunked(&params.query, 512).await {
+            Ok(embedding) => Some(embedding),
+            Err(e) => {
+                response
+                    .warnings
+                    .push(format!("Semantic retrieval failed: {e}"));
+                None
+            }
+        },
     };
     let semantic_decisions = store
         .semantic_decisions_if_available(
@@ -111,79 +135,123 @@ pub async fn run(store: &Arc<SqliteStore>, params: ArchQueryParams) -> Result<Ar
             valid_at,
             min_confidence,
         )
-        .await?;
-
+        .await?
+        .unwrap_or_default();
 
     let seed_ids = keyword_decisions
         .iter()
-        .chain(semantic_decisions.as_deref().unwrap_or(&[]).iter())
+        .chain(&semantic_decisions)
         .take(5)
         .map(|d| d.id.clone())
         .collect::<Vec<_>>();
     let graph_decisions = store
         .graph_neighbor_decisions(repo.id, &seed_ids, graph_depth, valid_at, min_confidence)
         .await?;
-    let decisions = rrf_merge(
-        &keyword_decisions,
-        semantic_decisions.as_deref().unwrap_or(&[]),
-        &graph_decisions,
-        top_k,
-    );
+    let fused = rrf_merge(&keyword_decisions, &semantic_decisions, &graph_decisions);
 
-    if semantic_decisions.is_none() {
-        response.warnings.push(
-            "Semantic retrieval skipped: no decision embedding provider is configured.".to_string(),
-        );
+    if params.explain {
+        response.retrieval = Some(retrieval_trace(&params.query, seed_ids, &fused, top_k));
     }
     if params.graph_depth > graph_depth {
         response
             .warnings
             .push("graph_depth was capped at 2 to keep query latency bounded.".to_string());
     }
+    let (decisions, neighbours): (Vec<_>, Vec<_>) = fused
+        .into_iter()
+        .take(top_k)
+        .map(|f| {
+            let neighbour = (!f.is_match()).then(|| f.decision.adr_id.clone());
+            (f.decision, neighbour)
+        })
+        .unzip();
+    let neighbours: Vec<String> = neighbours.into_iter().flatten().collect();
+    if !neighbours.is_empty() {
+        response.warnings.push(format!(
+            "related to the matches but not matching the query themselves: {}",
+            neighbours.join(", ")
+        ));
+    }
+
+    // Recorded observations that match, whether or not anything was extracted from them.
+    response.passages = store
+        .search_episode_passages(repo.id, &params.query, valid_at, top_k.min(MAX_PASSAGES))
+        .await?;
+    if !response.passages.is_empty() {
+        response.warnings.push(
+            concat!(
+                "passages are recorded observations quoted as written, not decisions or constraints; ",
+                "retractions recorded against their episode are listed on each passage."
+            )
+                .to_string(),
+        );
+    }
 
     if decisions.is_empty() {
-        response.answer = Some(format!(
-            "No decisions found matching '{}'. Try syncing ADRs first with sync_adrs_from_git.",
-            params.query
-        ));
+        response.answer = Some(if response.passages.is_empty() {
+            format!(
+                "No decisions found matching '{}'. Try syncing ADRs first with sync_adrs_from_git.",
+                params.query
+            )
+        } else {
+            format!(
+                "No decisions match '{}'; {} passage(s) of recorded observations do.",
+                params.query,
+                response.passages.len()
+            )
+        });
         return Ok(response);
     }
 
     // Fetch constraints for all matched decisions
     let decision_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
-    let constraints = store.find_constraints_for_decisions(&decision_ids).await?;
+    let constraints = store.find_constraints_for_decisions(&decision_ids, valid_at).await?;
 
     response.answer = Some(format!(
         "Found {} decision(s) matching '{}'.",
         decisions.len(),
         params.query
     ));
-    response.confidence = decisions
-        .iter()
-        .map(|d| d.confidence)
-        .fold(f64::INFINITY, f64::min);
-    if response.confidence == f64::INFINITY {
-        response.confidence = 0.0;
-    }
     response.decisions = decisions;
-    response.constraints = constraints;
+    response.constraints = select_constraints(constraints, &params.query, &mut response);
 
     if !params.include_full_text {
         truncate_response_text(&mut response);
     }
 
     crate::tools::freshness::attach_manifest(
-        &store,
+        store,
         repo.id,
         &repo_path,
-        "query",
-        &format!("{}|{}", params.query, params.valid_at.as_deref().unwrap_or("")),
         &mut response,
         crate::tools::freshness::VerifyMode::parse(params.verify.as_deref()),
     )
     .await?;
 
     Ok(response)
+}
+
+/// The constraints worth reading first: those mentioning the query's words,
+/// then those of the best-ranked decisions.
+fn select_constraints(
+    mut constraints: Vec<ConstraintSummary>,
+    query: &str,
+    response: &mut ArchResponse,
+) -> Vec<ConstraintSummary> {
+    const LIMIT: usize = 15;
+    let terms = query_terms(query);
+    constraints.sort_by_cached_key(|c| {
+        let rank = response.decisions.iter().position(|d| d.id == c.decision_id);
+        (!relevance::mentions_any(&c.text, &terms), rank, c.id.clone())
+    });
+    if constraints.len() > LIMIT {
+        response.warnings.push(format!(
+            "showing {LIMIT} of {} constraints of these decisions; find_decisions_for_code or a narrower query reaches the rest",
+            constraints.len()
+        ));
+        constraints.truncate(LIMIT);
+    }
+    constraints
 }
 
 pub(crate) fn truncate_response_text(response: &mut crate::domain::entities::ArchResponse) {
@@ -195,13 +263,16 @@ pub(crate) fn truncate_response_text(response: &mut crate::domain::entities::Arc
     }
 }
 
-fn snippet(s: &str, max_chars: usize) -> String {
+pub(crate) fn snippet(s: &str, max_chars: usize) -> String {
     let mut chars = s.char_indices();
     match chars.nth(max_chars) {
         None => s.to_string(),
         Some((byte_pos, _)) => format!("{}…", &s[..byte_pos]),
     }
 }
+
+/// Most passages of observations returned by one `query`.
+const MAX_PASSAGES: usize = 5;
 
 fn default_top_k() -> usize {
     10
@@ -211,38 +282,97 @@ fn default_graph_depth() -> usize {
     1
 }
 
+/// A decision after fusion, with the 1-based rank each retriever gave it
+/// (keyword, semantic, graph).
+struct Fused {
+    decision: DecisionSummary,
+    score: f64,
+    ranks: [Option<usize>; 3],
+}
+
+impl Fused {
+    /// Found by what it says, not only by what it is related to.
+    fn is_match(&self) -> bool {
+        self.ranks[0].is_some() || self.ranks[1].is_some()
+    }
+}
+
+/// Reciprocal Rank Fusion of the two retrievers that judge relevance to the
+/// query. Graph expansion starts from their results, so it adds no weight to
+/// them: decisions it alone reached follow, in its order, as context. Ties break
+/// on confidence, title and id, so one index always yields one order.
 fn rrf_merge(
-    keyword_decisions: &[crate::domain::entities::DecisionSummary],
-    semantic_decisions: &[crate::domain::entities::DecisionSummary],
-    graph_decisions: &[crate::domain::entities::DecisionSummary],
-    top_k: usize,
-) -> Vec<crate::domain::entities::DecisionSummary> {
+    keyword: &[DecisionSummary],
+    semantic: &[DecisionSummary],
+    graph: &[DecisionSummary],
+) -> Vec<Fused> {
     const RRF_K: f64 = 60.0;
+    const NEIGHBOURS: usize = 3;
 
-    let mut scores = std::collections::HashMap::<String, f64>::new();
-    let mut decisions =
-        std::collections::HashMap::<String, crate::domain::entities::DecisionSummary>::new();
-
-    for ranked_list in [keyword_decisions, semantic_decisions, graph_decisions] {
+    let mut fused = std::collections::HashMap::<&str, Fused>::new();
+    for (retriever, ranked_list) in [keyword, semantic, graph].into_iter().enumerate() {
         for (index, decision) in ranked_list.iter().enumerate() {
-            decisions
-                .entry(decision.id.clone())
-                .or_insert_with(|| decision.clone());
-            *scores.entry(decision.id.clone()).or_insert(0.0) += 1.0 / (RRF_K + index as f64 + 1.0);
+            let entry = fused.entry(&decision.id).or_insert_with(|| Fused {
+                decision: decision.clone(),
+                score: 0.0,
+                ranks: [None; 3],
+            });
+            if retriever < 2 {
+                entry.score += 1.0 / (RRF_K + index as f64 + 1.0);
+            }
+            entry.ranks[retriever] = Some(index + 1);
         }
     }
 
-    let mut ranked = decisions.into_values().collect::<Vec<_>>();
+    let mut ranked = fused.into_values().collect::<Vec<_>>();
     ranked.sort_by(|a, b| {
-        let b_score = scores.get(&b.id).copied().unwrap_or_default();
-        let a_score = scores.get(&a.id).copied().unwrap_or_default();
-        b_score
-            .total_cmp(&a_score)
-            .then_with(|| b.confidence.total_cmp(&a.confidence))
-            .then_with(|| a.title.cmp(&b.title))
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.ranks[2].cmp(&b.ranks[2]))
+            .then_with(|| b.decision.confidence.total_cmp(&a.decision.confidence))
+            .then_with(|| a.decision.title.cmp(&b.decision.title))
+            .then_with(|| a.decision.id.cmp(&b.decision.id))
     });
-    ranked.truncate(top_k);
+    let direct = ranked.iter().filter(|f| f.is_match()).count();
+    ranked.truncate(direct + NEIGHBOURS);
     ranked
+}
+
+fn retrieval_trace(
+    query: &str,
+    graph_seeds: Vec<String>,
+    fused: &[Fused],
+    top_k: usize,
+) -> RetrievalTrace {
+    const MIN_CANDIDATES: usize = 25;
+    let terms = query_terms(query);
+    let candidates = fused
+        .iter()
+        .take(top_k.max(MIN_CANDIDATES))
+        .map(|f| {
+            let text = format!("{} {}", f.decision.title, f.decision.text).to_lowercase();
+            RetrievalCandidate {
+                decision_id: f.decision.id.clone(),
+                adr_id: f.decision.adr_id.clone(),
+                title: f.decision.title.clone(),
+                score: f.score,
+                keyword_rank: f.ranks[0],
+                semantic_rank: f.ranks[1],
+                graph_rank: f.ranks[2],
+                matched_terms: terms
+                    .iter()
+                    .filter(|t| relevance::mentions_any(&text, std::slice::from_ref(*t)))
+                    .cloned()
+                    .collect(),
+            }
+        })
+        .collect();
+    RetrievalTrace {
+        terms,
+        graph_seeds,
+        candidates,
+        candidates_total: fused.len(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +458,7 @@ Query retrieval must include constraints attached to returned decisions.
             episode_id: None,
             title: title.to_string(),
             status: "accepted".to_string(),
+            superseded_by: Vec::new(),
             text: title.to_string(),
             valid_from: "2024-01-01T00:00:00Z".to_string(),
             valid_to: None,
@@ -363,6 +494,7 @@ Query retrieval must include constraints attached to returned decisions.
                 min_confidence: 0.0,
                 include_full_text: true,
                 verify: None,
+                explain: false,
             },
         )
         .await
@@ -404,6 +536,7 @@ Query retrieval must include constraints attached to returned decisions.
                 min_confidence: 0.0,
                 include_full_text: true,
                 verify: None,
+                explain: false,
             },
         )
         .await
@@ -562,6 +695,7 @@ Query retrieval must include constraints attached to returned decisions.
                 min_confidence: 0.0,
                 include_full_text: true,
                 verify: None,
+                explain: false,
             },
         )
         .await
@@ -610,6 +744,7 @@ Query retrieval must include constraints attached to returned decisions.
                 min_confidence: 0.0,
                 include_full_text: true,
                 verify: None,
+                explain: false,
             },
         )
         .await
@@ -691,6 +826,7 @@ Query retrieval must include constraints attached to returned decisions.
                 min_confidence: 0.0,
                 include_full_text: true,
                 verify: None,
+                explain: false,
             },
         )
         .await
@@ -706,6 +842,7 @@ Query retrieval must include constraints attached to returned decisions.
                 min_confidence: 0.0,
                 include_full_text: true,
                 verify: None,
+                explain: false,
             },
         )
         .await
@@ -715,14 +852,72 @@ Query retrieval must include constraints attached to returned decisions.
         assert!(two_hop.decisions.iter().any(|d| d.adr_id == "ADR-0003"));
     }
 
+    #[tokio::test]
+    async fn explain_reports_the_ranks_behind_the_returned_decisions() {
+        let td = tempfile::tempdir().expect("tempdir");
+        git2::Repository::init(td.path()).expect("git init");
+        std::fs::write(td.path().join("0001-sqlite.md"), SQLITE_ADR).expect("write adr");
+        let store = test_store().await;
+        sync_adrs(
+            &store,
+            SyncAdrsFromGitParams {
+                repo_path: td.path().to_string_lossy().to_string(),
+                adr_glob: "*.md".to_string(),
+            },
+        )
+        .await
+        .expect("sync");
+
+        let ask = |explain| ArchQueryParams {
+            repo_path: td.path().to_string_lossy().to_string(),
+            query: "sqlite storage".to_string(),
+            valid_at: None,
+            top_k: 10,
+            graph_depth: 1,
+            min_confidence: 0.0,
+            include_full_text: false,
+            verify: None,
+            explain,
+        };
+        let plain = run(&store, ask(false)).await.expect("query");
+        assert!(plain.retrieval.is_none());
+
+        let explained = run(&store, ask(true)).await.expect("explained query");
+        let trace = explained.retrieval.expect("retrieval trace");
+        assert_eq!(trace.terms, ["sqlite", "storage"]);
+        assert!(!explained.decisions.is_empty());
+        let returned: Vec<&str> = explained.decisions.iter().map(|d| d.id.as_str()).collect();
+        let ranked: Vec<&str> = trace
+            .candidates
+            .iter()
+            .take(returned.len())
+            .map(|c| c.decision_id.as_str())
+            .collect();
+        assert_eq!(returned, ranked);
+        assert_eq!(trace.candidates[0].keyword_rank, Some(1));
+        assert!(trace.candidates[0].matched_terms.contains(&"sqlite".to_string()));
+    }
+
     #[test]
     fn rrf_boosts_decisions_seen_by_multiple_retrievers() {
         let keyword = vec![summary("A", "keyword only"), summary("B", "both")];
         let semantic = vec![summary("B", "both")];
         let graph = Vec::new();
 
-        let ranked = rrf_merge(&keyword, &semantic, &graph, 10);
+        let ranked = rrf_merge(&keyword, &semantic, &graph);
 
-        assert_eq!(ranked[0].id, "B");
+        assert_eq!(ranked[0].decision.id, "B");
+        assert_eq!(ranked[0].ranks, [Some(2), Some(1), None]);
+    }
+
+    #[test]
+    fn being_related_to_a_match_does_not_outrank_a_match() {
+        let keyword = vec![summary("A", "best"), summary("B", "weaker")];
+        let graph = ["N1", "B", "N2", "N3", "N4"].map(|id| summary(id, id));
+
+        let ranked = rrf_merge(&keyword, &[], &graph);
+
+        let order: Vec<&str> = ranked.iter().map(|f| f.decision.id.as_str()).collect();
+        assert_eq!(order, ["A", "B", "N1", "N2", "N3"]);
     }
 }

@@ -14,7 +14,7 @@ use crate::storage::SqliteStore;
 pub struct TraceSymbolHistoryParams {
     /// Absolute path to the repository root.
     pub repo_path: String,
-    /// Symbol name, file path (relative to repo root), or route pattern to trace.
+    /// Exact symbol name to trace.
     pub symbol: String,
     /// ISO-8601 lower bound for the trace window (inclusive). Null = no lower bound.
     #[serde(default)]
@@ -26,9 +26,13 @@ pub struct TraceSymbolHistoryParams {
 
 #[derive(Debug, Serialize)]
 pub struct TraceEvent {
-    /// ISO-8601 timestamp when the event occurred or was recorded.
+    /// ISO-8601 timestamp of the event, on the clock named by `clock`.
     pub occurred_at: String,
-    /// Event kind: "symbol_seen", "decision_activated", "decision_superseded",
+    /// "source": when the commit or episode says it happened. "recorded":
+    /// when Weaver came to hold, or stopped holding, the row.
+    pub clock: &'static str,
+    /// Event kind: "symbol_added", "symbol_removed" (at commit time),
+    /// "decision_activated", "decision_superseded",
     /// "commit", "episode", "constraint_activated", "constraint_superseded".
     pub event_type: String,
     pub entity_id: String,
@@ -41,10 +45,10 @@ pub struct TraceEvent {
 #[derive(Debug, Serialize)]
 pub struct TraceSymbolHistoryResult {
     pub symbol: String,
-    /// File path where the symbol was most recently observed, if any.
+    /// A working-tree file that currently contains the symbol, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_file: Option<String>,
-    /// Earliest ingested timestamp for this symbol.
+    /// Time of the earliest commit that added the symbol, if commit history is ingested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_seen: Option<String>,
     /// Timeline sorted oldest → newest.
@@ -72,55 +76,71 @@ pub async fn run(
     let mut warnings: Vec<String> = vec![];
     let mut timeline: Vec<TraceEvent> = vec![];
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     let from = params.valid_from.as_deref().unwrap_or("0001-01-01T00:00:00Z");
     let to = params.valid_to.as_deref().unwrap_or("9999-12-31T23:59:59Z");
 
     // ------------------------------------------------------------------
-    // 1. Symbol spans — all ingested appearances of this symbol name
+    // 1. The symbol now (working tree) and its history (commit observations,
+    //    at commit time)
     // ------------------------------------------------------------------
-    let symbol_spans = store
-        .trace_symbol_spans(repo.id, &params.symbol, from, to)
+    let current: Vec<(String, String)> = store
+        .symbols_named(repo.id, &params.symbol, None)
+        .await?
+        .into_iter()
+        .map(|s| (s.file, s.kind))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let changes = store
+        .symbol_changes(repo.id, &params.symbol, from, to)
         .await?;
 
-    let first_seen = symbol_spans
+    let current_file = current.first().map(|(f, _)| f.clone());
+    let first_seen = changes
         .iter()
-        .map(|s| s.valid_from.clone())
-        .min();
+        .find(|c| c.change == "added")
+        .map(|c| c.source_time.clone());
 
-    let current_file = symbol_spans
-        .iter()
-        .filter(|s| s.valid_to.is_none())
-        .map(|s| s.file_path.clone())
-        .next();
-
-    if symbol_spans.is_empty() {
+    if current.is_empty() && changes.is_empty() {
         warnings.push(format!(
-            "symbol '{}' not found in the ingested index — run ingest_symbols first",
+            "symbol '{}' not found in the working tree or commit history — run ingest_symbols and sync_commits_from_git",
             params.symbol
         ));
+    } else if changes.is_empty() {
+        warnings.push(
+            "no commit history for this symbol — run sync_commits_from_git for when it was added".to_string(),
+        );
     }
 
-    for span in &symbol_spans {
-        let summary = if let Some(ref vt) = span.valid_to {
-            format!("{} {} first seen in {} (removed {})", span.kind, span.name, span.file_path, vt)
-        } else {
-            format!("{} {} in {} (still active)", span.kind, span.name, span.file_path)
-        };
+    for c in &changes {
         timeline.push(TraceEvent {
-            occurred_at: span.valid_from.clone(),
-            event_type: "symbol_seen".to_string(),
-            entity_id: span.id.clone(),
-            entity_type: "symbol".to_string(),
-            summary,
+            occurred_at: c.source_time.clone(),
+            clock: "source",
+            event_type: format!("symbol_{}", c.change),
+            entity_id: c.commit_id.clone(),
+            entity_type: "commit".to_string(),
+            summary: format!(
+                "{} {} {} in {} ({})",
+                c.kind,
+                params.symbol,
+                c.change,
+                c.file_path,
+                &c.sha[..c.sha.len().min(8)]
+            ),
             confidence: 1.0,
         });
     }
 
     // Collect unique file paths to join against decisions and commits
     let file_paths: Vec<String> = {
-        let mut fps: Vec<String> = symbol_spans.iter().map(|s| s.file_path.clone()).collect();
+        let mut fps: Vec<String> = current
+            .iter()
+            .map(|(f, _)| f.clone())
+            .chain(changes.iter().map(|c| c.file_path.clone()))
+            .collect();
+        fps.sort();
         fps.dedup();
         fps
     };
@@ -133,24 +153,13 @@ pub async fn run(
         .await?;
 
     for (decision_id, adr_id, title, valid_from, valid_to, confidence) in &decision_rows {
-        let (event_type, summary) = if valid_to.is_none() {
-            (
-                "decision_activated".to_string(),
-                format!("decision '{}' activated ({})", title, adr_id),
-            )
-        } else {
-            (
-                "decision_superseded".to_string(),
-                format!("decision '{}' closed ({})", title, adr_id),
-            )
-        };
-        let occurred_at = valid_from.clone();
         timeline.push(TraceEvent {
-            occurred_at,
-            event_type,
+            occurred_at: valid_from.clone(),
+            clock: "recorded",
+            event_type: "decision_activated".to_string(),
             entity_id: decision_id.clone(),
             entity_type: "decision".to_string(),
-            summary,
+            summary: format!("decision '{}' activated ({})", title, adr_id),
             confidence: *confidence,
         });
 
@@ -158,6 +167,7 @@ pub async fn run(
         if let Some(vt) = valid_to {
             timeline.push(TraceEvent {
                 occurred_at: vt.clone(),
+                clock: "recorded",
                 event_type: "decision_superseded".to_string(),
                 entity_id: decision_id.clone(),
                 entity_type: "decision".to_string(),
@@ -178,6 +188,7 @@ pub async fn run(
     for (constraint_id, text, valid_from, valid_to, confidence) in &constraint_rows {
         timeline.push(TraceEvent {
             occurred_at: valid_from.clone(),
+            clock: "recorded",
             event_type: "constraint_activated".to_string(),
             entity_id: constraint_id.clone(),
             entity_type: "constraint".to_string(),
@@ -187,6 +198,7 @@ pub async fn run(
         if let Some(vt) = valid_to {
             timeline.push(TraceEvent {
                 occurred_at: vt.clone(),
+                clock: "recorded",
                 event_type: "constraint_superseded".to_string(),
                 entity_id: constraint_id.clone(),
                 entity_type: "constraint".to_string(),
@@ -221,6 +233,7 @@ pub async fn run(
             .collect::<String>();
         timeline.push(TraceEvent {
             occurred_at: source_time.clone(),
+            clock: "source",
             event_type: "commit".to_string(),
             entity_id: commit_id.clone(),
             entity_type: "commit".to_string(),
@@ -239,6 +252,7 @@ pub async fn run(
     for (episode_id, source, content, occurred_at) in &episode_rows {
         timeline.push(TraceEvent {
             occurred_at: occurred_at.clone(),
+            clock: "source",
             event_type: "episode".to_string(),
             entity_id: episode_id.clone(),
             entity_type: "episode".to_string(),
@@ -253,8 +267,10 @@ pub async fn run(
     timeline.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at));
     {
         use std::collections::HashSet;
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        timeline.retain(|e| seen.insert((e.entity_id.clone(), e.event_type.clone())));
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        timeline.retain(|e| {
+            seen.insert((e.entity_id.clone(), e.event_type.clone(), e.summary.clone()))
+        });
     }
 
     Ok(TraceSymbolHistoryResult {
@@ -302,6 +318,16 @@ mod tests {
 
         let store = make_store(&td).await;
 
+        // An empty repository that has been registered, as any ingest does.
+
+        store
+
+            .upsert_repository(&dunce::canonicalize(&repo).unwrap().to_string_lossy(), None)
+
+            .await
+
+            .unwrap();
+
         let result = run(
             &store,
             TraceSymbolHistoryParams {
@@ -346,25 +372,27 @@ mod tests {
                 None,
             )
             .await?;
-        let file_id = store
-            .upsert_file(repo_row.id, "src/storage/sqlite.rs", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
-            .await?;
+        let observation = crate::storage::sqlite::FileObservation {
+            path: "src/storage/sqlite.rs".to_string(),
+            content_hash: "h".to_string(),
+            symbols: vec![crate::adapters::symbols::Symbol {
+                name: "connect".to_string(),
+                kind: "function".to_string(),
+                start_line: 10,
+                end_line: 20,
+                signature: None,
+                return_type: None,
+                visibility: None,
+                is_async: false,
+                complexity: None,
+                decorators: vec![],
+            }],
+            refs: vec![],
+            bindings: vec![],
+            routes: vec![],
+        };
         store
-            .insert_symbol(
-                file_id,
-                "connect",
-                "function",
-                10,
-                20,
-                "2026-01-01T00:00:00Z",
-                "2026-01-01T00:00:00Z",
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-            )
+            .record_file_version(repo_row.id, &observation, "2026-01-01T00:00:00Z")
             .await?;
 
         let result = run(
@@ -379,11 +407,11 @@ mod tests {
         .await?;
 
         assert!(!result.timeline.is_empty(), "should have timeline events");
-        let has_symbol_event = result
-            .timeline
-            .iter()
-            .any(|e| e.event_type == "symbol_seen");
-        assert!(has_symbol_event);
+        assert_eq!(result.current_file.as_deref(), Some("src/storage/sqlite.rs"));
+        assert!(
+            result.timeline.iter().any(|e| e.event_type == "decision_activated"),
+            "the ADR linking the symbol's file governs it"
+        );
         Ok(())
     }
 }

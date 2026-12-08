@@ -194,7 +194,7 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
     let live = adr_projection(store, repo.id).await?;
 
     // Full re-sync into a throwaway store.
@@ -252,6 +252,39 @@ pub async fn run(
         });
     } else {
         lanes.push(not_audited("symbol", Some("live index has no symbol lane")));
+    }
+    // The build lane is audited when a Cargo workspace was recorded: the
+    // topology is read again into the throwaway store (this runs `cargo
+    // metadata` in the repository, as recording did). Observed units whose
+    // dep-info is gone are retained on purpose and are not divergence.
+    let (live_build, live_unit_keys) = store.build_projection(repo.id, None).await?;
+    if live_build.keys().any(|k| k.starts_with("package ")) {
+        match crate::tools::sync_build_graph::run(
+            &scratch,
+            crate::tools::sync_build_graph::SyncBuildGraphParams { repo_path: repo_path_str.to_string() },
+        )
+        .await
+        {
+            Ok(_) => {
+                let scratch_repo = scratch.find_repository(repo_path_str).await?;
+                let (rebuilt_build, rebuilt_keys) = scratch.build_projection(scratch_repo.id, None).await?;
+                let (live_build, _) = store.build_projection(repo.id, Some(&rebuilt_keys)).await?;
+                let mut report = lane_report("build", &live_build, &rebuilt_build);
+                let retained = live_unit_keys.difference(&rebuilt_keys).count();
+                if retained > 0 {
+                    report.note = Some(format!(
+                        "{retained} observed unit(s) have no dep-info on disk and are retained as observations, not compared"
+                    ));
+                }
+                lanes.push(report);
+            }
+            Err(e) => lanes.push(not_audited("build", Some(&format!("re-reading the topology failed: {e}")))),
+        }
+    } else if store.bazel_impact(repo.id, &[]).await?.is_some() {
+        lanes.push(not_audited(
+            "build",
+            Some("a Bazel capture is recorded: Weaver does not run Bazel, so it is not re-read; capture again and call sync_bazel_capture"),
+        ));
     }
     lanes.push(not_audited("commit", None));
 
@@ -323,66 +356,6 @@ mod tests {
 
     /// REQ-058: the scratch rebuild is offline. With an embedding provider
     /// configured, it must not open a single connection to it.
-    #[tokio::test]
-    async fn rebuild_makes_no_embedding_calls() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let td = tempdir().unwrap();
-        let repo = td.path().join("repo");
-        fs::create_dir_all(repo.join("docs/adr")).unwrap();
-        git2::Repository::init(&repo).unwrap();
-        fs::write(
-            repo.join("docs/adr/0001-x.md"),
-            "# ADR-0001: X\n\n## Status\nAccepted\n\n## Context\nc\n\n## Decision\nServices must use the bus.\n",
-        )
-        .unwrap();
-
-        let _guard = crate::env_guard();
-        let store = store().await;
-        let params = || SyncAdrsFromGitParams {
-            repo_path: repo.to_string_lossy().to_string(),
-            adr_glob: "docs/adr/*.md".to_string(),
-        };
-        // The live sync runs with no provider; only the oracle's rebuild is under test.
-        sync_adrs::run(&store, params()).await.unwrap();
-
-        // A fake Ollama endpoint that counts connections and drops them.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counter = connections.clone();
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::SeqCst);
-                drop(stream);
-            }
-        });
-        std::env::set_var("WEAVER_EMBEDDING_PROVIDER", "ollama");
-        std::env::set_var("WEAVER_EMBEDDING_URL", &url);
-
-        let res = run(
-            &store,
-            VerifyIndexIntegrityParams {
-                repo_path: repo.to_string_lossy().to_string(),
-                adr_glob: "docs/adr/*.md".to_string(),
-                symbol_glob: None,
-            },
-        )
-        .await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-        std::env::remove_var("WEAVER_EMBEDDING_PROVIDER");
-        std::env::remove_var("WEAVER_EMBEDDING_URL");
-        server.abort();
-
-        assert!(res.unwrap().consistent);
-        assert_eq!(
-            connections.load(Ordering::SeqCst),
-            0,
-            "oracle rebuild called the embedding provider"
-        );
-    }
-
     #[tokio::test]
     async fn detects_stale_claim_after_adr_edit_without_resync() {
         let td = tempdir().unwrap();

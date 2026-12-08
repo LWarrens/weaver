@@ -31,11 +31,11 @@ pub struct IndexStatusResult {
 pub struct IndexState {
     pub adrs: EntityStatus,
     pub decisions: EmbeddableStatus,
-    pub constraints: EmbeddableStatus,
-    pub episodes: EmbeddableStatus,
+    pub constraints: SimpleStatus,
+    pub episodes: SimpleStatus,
     pub commits: EmbeddableStatus,
-    pub pull_requests: EmbeddableStatus,
-    pub symbols: EmbeddableStatus,
+    pub pull_requests: SimpleStatus,
+    pub symbols: SimpleStatus,
     pub files: SimpleStatus,
 }
 
@@ -76,7 +76,7 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
     let c: IndexStatusCounts = store.index_status_counts(repo.id).await?;
     let lanes = crate::tools::freshness::lane_statuses(store, repo.id, &repo_path)
         .await
@@ -104,16 +104,12 @@ pub async fn run(
                 coverage: coverage(c.decisions_embedded, c.decisions_total),
                 last_ingested_at: c.decisions_last_ingested_at,
             },
-            constraints: EmbeddableStatus {
+            constraints: SimpleStatus {
                 total: c.constraints_total,
-                embedded: c.constraints_embedded,
-                coverage: coverage(c.constraints_embedded, c.constraints_total),
                 last_ingested_at: c.constraints_last_ingested_at,
             },
-            episodes: EmbeddableStatus {
+            episodes: SimpleStatus {
                 total: c.episodes_total,
-                embedded: c.episodes_embedded,
-                coverage: coverage(c.episodes_embedded, c.episodes_total),
                 last_ingested_at: c.episodes_last_ingested_at,
             },
             commits: EmbeddableStatus {
@@ -122,16 +118,12 @@ pub async fn run(
                 coverage: coverage(c.commits_embedded, c.commits_total),
                 last_ingested_at: c.commits_last_ingested_at,
             },
-            pull_requests: EmbeddableStatus {
+            pull_requests: SimpleStatus {
                 total: c.prs_total,
-                embedded: c.prs_embedded,
-                coverage: coverage(c.prs_embedded, c.prs_total),
                 last_ingested_at: c.prs_last_ingested_at,
             },
-            symbols: EmbeddableStatus {
+            symbols: SimpleStatus {
                 total: c.symbols_total,
-                embedded: c.symbols_embedded,
-                coverage: coverage(c.symbols_embedded, c.symbols_total),
                 last_ingested_at: c.symbols_last_ingested_at,
             },
             files: SimpleStatus {
@@ -307,6 +299,16 @@ mod tests {
         let db_url = format!("sqlite:{}?mode=rwc", db_path.display());
         let store = Arc::new(SqliteStore::connect(&db_url).await?);
         store.run_migrations().await?;
+
+        // An empty repository that has been registered, as any ingest does.
+
+        store
+
+            .upsert_repository(&dunce::canonicalize(&repo).unwrap().to_string_lossy(), None)
+
+            .await
+
+            .unwrap();
 
         let result = run(
             &store,

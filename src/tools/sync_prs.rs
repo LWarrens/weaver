@@ -13,20 +13,19 @@ use std::sync::Arc;
 use chrono::Utc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::adapters::pr_refs::{parse_github_remote, parse_pr_from_commit};
-use crate::domain::anchors;
-use crate::domain::entities::{AnchorIdentity, AnchorSource, Locator};
-use crate::embeddings::{pack_f32, provider_from_env};
+
 use crate::error::Error;
 use crate::github::{GitHubClient, PrDetail, PrLookup};
-use crate::storage::sqlite::TemporalEdge;
 use crate::storage::SqliteStore;
-use crate::tools::record_episode::{self, RecordDecisionEpisodeParams};
-use crate::tools::sync_commits::extract_adr_refs;
+use crate::tools::record_episode::{self, RecordObservationParams};
+use crate::tools::sync_commits::{link_git_source, GitSource};
 
 const MAX_WARNINGS: usize = 20;
+
+/// Source prefix of the episodes this lane mines from pull request text.
+pub(crate) const MINED_SOURCE: &str = "sync_prs:";
 
 // ---------------------------------------------------------------------------
 // Input / output
@@ -71,7 +70,6 @@ pub struct SyncPrsResult {
     /// PRs whose text was recorded as an episode for fact extraction.
     pub episodes_recorded: usize,
     /// Architectural facts the LLM extracted from that PR text.
-    pub facts_mined: usize,
     /// `github` when API enrichment was active, else `git_only`.
     pub enrichment_mode: String,
     pub warnings: Vec<String>,
@@ -112,6 +110,7 @@ pub async fn run(
     })?;
 
     let repo = store.upsert_repository(repo_path_str, None).await?;
+    let _writer = store.lock_repository(repo.id).await?;
 
     // git2 types are not Send: collect everything git-side in a blocking task.
     let branch = params.branch.clone();
@@ -149,7 +148,6 @@ pub async fn run(
     let enrichment_mode = if enrichment_active { "github" } else { "git_only" };
 
     let decisions = store.list_all_decisions(repo.id, None).await?;
-    let embedding_provider = provider_from_env();
     let mine_decisions = params.mine_decisions.unwrap_or(true);
 
     let mut prs_ingested = 0usize;
@@ -158,7 +156,6 @@ pub async fn run(
     let mut prs_not_a_pr = 0usize;
     let mut links_created = 0usize;
     let mut episodes_recorded = 0usize;
-    let mut facts_mined = 0usize;
 
     for raw in &raw_prs {
         let existing = store.find_pull_request_by_ref(repo.id, &raw.pr_ref).await?;
@@ -251,89 +248,16 @@ pub async fn run(
         }
 
         let text = pr_text(raw, detail.as_ref());
-
-        if let Some(ref provider) = embedding_provider {
-            if let Ok(vec) = provider.embed_chunked(&text, 512).await {
-                if !vec.is_empty() {
-                    let blob = pack_f32(&vec);
-                    let _ = store.update_pull_request_embedding(&pr_id, &blob).await;
-                }
-            }
-        }
-
-        // --- Phase A: explicit ADR reference (0.95) -------------------------
-        let adr_refs = extract_adr_refs(&text);
-        for adr_ref in &adr_refs {
-            if let Some(decision) = decisions
-                .iter()
-                .find(|d| d.adr_id.eq_ignore_ascii_case(adr_ref))
-            {
-                link_decision_to_pr(
-                    store,
-                    repo.id,
-                    &decision.id,
-                    &pr_id,
-                    &raw.pr_ref,
-                    &text,
-                    0.95,
-                    &raw.source_time,
-                    &now,
-                )
-                .await?;
-                links_created += 1;
-            }
-        }
-
-        // --- Phase B: keyword overlap (0.6), only when no explicit ref -------
-        if adr_refs.is_empty() {
-            let pr_words: std::collections::HashSet<&str> = text
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() >= 4)
-                .collect();
-
-            for decision in &decisions {
-                let title_words: std::collections::HashSet<&str> = decision
-                    .title
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|w| w.len() >= 4)
-                    .collect();
-
-                if pr_words.intersection(&title_words).count() >= 2 {
-                    link_decision_to_pr(
-                        store,
-                        repo.id,
-                        &decision.id,
-                        &pr_id,
-                        &raw.pr_ref,
-                        &text,
-                        0.6,
-                        &raw.source_time,
-                        &now,
-                    )
-                    .await?;
-                    links_created += 1;
-                }
-            }
-        }
+        let source = GitSource {
+            ref_type: "pr",
+            ref_id: &pr_id,
+            text: &text,
+        };
+        links_created += link_git_source(store, &source, &decisions, &now).await?;
 
         // --- associate the PR with the commit it merged, and its files ------
         match store.find_commit_id_by_sha(repo.id, &raw.merge_sha).await? {
             Some(commit_id) => {
-                let edge = TemporalEdge {
-                    id: Uuid::new_v4(),
-                    edge_type: "includes".to_string(),
-                    source_id: pr_id.clone(),
-                    source_type: "pr".to_string(),
-                    target_id: commit_id.clone(),
-                    target_type: "commit".to_string(),
-                    valid_from: raw.source_time.clone(),
-                    valid_to: None,
-                    ingested_at: now.clone(),
-                    confidence: 1.0,
-                    evidence_refs: vec![],
-                };
-                store.insert_temporal_edge_if_absent(&edge).await?;
-
                 for fp in &raw.files {
                     let _ = store.insert_commit_file(&commit_id, fp, &now).await;
                 }
@@ -353,19 +277,19 @@ pub async fn run(
         // architecturally meaningful. Facts land as temporal edges carrying the
         // model's own confidence — never at `proven` grade.
         if mine_decisions {
-            let ep = RecordDecisionEpisodeParams {
+            let ep = RecordObservationParams {
                 repo_path: repo_path_str.to_string(),
-                source: format!("github:pr/{}", raw.pr_ref),
+                // Marks the episode as mined: a later sync can produce it again.
+                source: format!("{MINED_SOURCE}pr/{}", raw.pr_ref),
                 source_uri: detail.as_ref().and_then(|d| d.url.clone()),
                 occurred_at: raw.source_time.clone(),
                 content: text.clone(),
                 decisions: None,
-                dedup_threshold: None,
             };
-            match record_episode::run(store, ep).await {
+            // This run already holds the writer lock.
+            match record_episode::record_locked(store, &repo_path, &repo, ep).await {
                 Ok(resp) => {
                     episodes_recorded += 1;
-                    facts_mined += resp.facts_extracted;
                     warnings.extend(resp.warnings);
                 }
                 Err(e) => warnings.push(format!("decision mining failed for PR {}: {}", raw.pr_ref, e)),
@@ -385,7 +309,6 @@ pub async fn run(
         prs_not_a_pr,
         links_created,
         episodes_recorded,
-        facts_mined,
         enrichment_mode: enrichment_mode.to_string(),
         warnings,
         warnings_total,
@@ -414,73 +337,12 @@ fn pr_text(raw: &RawPr, detail: Option<&PrDetail>) -> String {
     parts.join("\n")
 }
 
-/// Record a decision↔PR link, its `evidences` edge, and PR-anchored evidence on
-/// the decision's open claims. All three are idempotent across re-runs.
-#[allow(clippy::too_many_arguments)]
-async fn link_decision_to_pr(
-    store: &Arc<SqliteStore>,
-    repo_id: Uuid,
-    decision_id: &str,
-    pr_id: &str,
-    pr_ref: &str,
-    text: &str,
-    confidence: f64,
-    source_time: &str,
-    now: &str,
-) -> Result<(), Error> {
-    store
-        .insert_decision_git_link(decision_id, "pr", pr_id, confidence, source_time, now, "git_history")
-        .await?;
-
-    let edge = TemporalEdge {
-        id: Uuid::new_v4(),
-        edge_type: "evidences".to_string(),
-        source_id: pr_id.to_string(),
-        source_type: "pr".to_string(),
-        target_id: decision_id.to_string(),
-        target_type: "decision".to_string(),
-        valid_from: now.to_string(),
-        valid_to: None,
-        ingested_at: now.to_string(),
-        confidence,
-        evidence_refs: vec![],
-    };
-    store.insert_temporal_edge_if_absent(&edge).await?;
-
-    // A merged PR is immutable, so these anchors never go stale
-    // (verify_evidence treats AnchorSource::Pr as an immutable source).
-    let Ok(decision_uuid) = Uuid::parse_str(decision_id) else {
-        return Ok(());
-    };
-    let identity = AnchorIdentity {
-        source_kind: AnchorSource::Pr,
-        source_uri: format!("pr:{pr_ref}"),
-        subpath: String::new(),
-    };
-    for claim in store.claims_for_subject("decision", decision_uuid).await? {
-        store
-            .insert_evidence_anchor(&anchors::build_anchor(
-                repo_id,
-                claim.id,
-                identity.clone(),
-                Locator::Chars {
-                    start: 0,
-                    end: text.chars().count(),
-                },
-                text,
-                None,
-                None,
-                now,
-                Some(source_time.to_string()),
-            ))
-            .await?;
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // git collection
 // ---------------------------------------------------------------------------
+
+/// (pull requests, warnings, `origin` URL)
+type CollectedPrs = (Vec<RawPr>, Vec<String>, Option<String>);
 
 /// Walk commits and identify pull requests. Returns (prs newest-first, warnings,
 /// origin remote URL).
@@ -489,7 +351,7 @@ fn collect_prs(
     branch: Option<&str>,
     since: Option<&str>,
     limit: usize,
-) -> Result<(Vec<RawPr>, Vec<String>, Option<String>), Error> {
+) -> Result<CollectedPrs, Error> {
     let git_repo = git2::Repository::open(repo_path).map_err(|e| Error::InvalidInput {
         field: "repo_path",
         reason: format!("failed to open git repository: {}", e),
@@ -536,14 +398,8 @@ fn collect_prs(
 
     let mut prs = Vec::new();
     let mut warnings = Vec::new();
-    let mut scanned = 0usize;
 
-    for oid in revwalk.flatten() {
-        if scanned >= limit {
-            break;
-        }
-        scanned += 1;
-
+    for oid in revwalk.flatten().take(limit) {
         let commit = match git_repo.find_commit(oid) {
             Ok(c) => c,
             Err(e) => {
@@ -915,14 +771,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mines_facts_from_pr_text_once_per_pr() -> Result<(), Box<dyn std::error::Error>> {
+    async fn records_pr_text_as_episodes_once_per_pr() -> Result<(), Box<dyn std::error::Error>> {
         let _guard = crate::env_guard();
-        std::env::set_var("WEAVER_LLM_PROVIDER", "mock");
-        std::env::set_var(
-            "WEAVER_LLM_RESPONSE",
-            r#"[{"subject":"orders","relation":"must_use","object":"response cache","confidence":0.7}]"#,
-        );
-
         let td = tempdir()?;
         let repo_path = td.path().join("repo");
         build_repo(&repo_path)?;
@@ -932,17 +782,12 @@ mod tests {
         p.mine_decisions = Some(true);
         let first = run(&store, p).await?;
         assert_eq!(first.episodes_recorded, 2, "both PRs recorded as episodes");
-        assert_eq!(first.facts_mined, 2, "one fact extracted per PR");
 
-        // Mining is gated on first sight, so a re-sync must not re-invoke the LLM.
+        // Recording is gated on first sight, so a re-sync records nothing.
         let mut p2 = params(&repo_path);
         p2.mine_decisions = Some(true);
         let second = run(&store, p2).await?;
-        assert_eq!(second.episodes_recorded, 0, "re-sync mines nothing");
-        assert_eq!(second.facts_mined, 0);
-
-        std::env::remove_var("WEAVER_LLM_PROVIDER");
-        std::env::remove_var("WEAVER_LLM_RESPONSE");
+        assert_eq!(second.episodes_recorded, 0, "re-sync records nothing");
         Ok(())
     }
 

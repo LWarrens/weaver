@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { McpHttpClient, extractToolPayload, type RepoSummary } from "../lib/mcp";
+  import { McpHttpClient, extractToolPayload, jobMessage, jobView, type RepoSummary } from "../lib/mcp";
 
   export let onNavigate: (path: string) => void;
 
   const ENDPOINT_KEY = "weaver.endpoint";
-  let endpoint = sessionStorage.getItem(ENDPOINT_KEY) ?? "http://127.0.0.1:8444/mcp";
+  let endpoint = sessionStorage.getItem(ENDPOINT_KEY) ?? "http://127.0.0.1:8444/admin/mcp";
   let status = "idle"; // idle | connecting | connected | error
   let errorMsg = "";
   let repos: RepoSummary[] = [];
@@ -81,18 +81,15 @@
       const raw = await client.callTool("ingest_symbols", {
         repo_path: newRepoPath.trim(),
       });
-      const text = payloadText(raw);
-
-      const m = text.match(/job[_\s-]?id[:\s]+([a-f0-9-]{36})/i);
-      if (m) {
-        indexJobId = m[1]!;
-        indexMsg = `job ${indexJobId.slice(0, 8)}… running`;
+      const job = jobView(raw);
+      if (job) {
+        indexJobId = job.job_id;
+        indexMsg = jobMessage(job);
         await refreshRepos(); // repo record exists now; show it immediately
         startIndexPoll();
       } else {
-        indexMsg = text.slice(0, 160);
-        indexState = "done";
-        await refreshRepos();
+        indexMsg = payloadText(raw).slice(0, 160);
+        indexState = "error";
       }
     } catch (err) {
       indexMsg = err instanceof Error ? err.message : String(err);
@@ -103,7 +100,7 @@
   async function cancelIndex() {
     if (!client || !indexJobId) return;
     try {
-      await client.callTool("cancel_ingest", { job_id: indexJobId });
+      await client.callTool("cancel_job", { job_id: indexJobId });
     } catch {
       // ignore — poll will pick up cancellation state
     }
@@ -113,16 +110,13 @@
     indexPollTimer = setInterval(async () => {
       if (!client || !indexJobId) return;
       try {
-        const text = payloadText(
-          await client.callTool("ingest_symbols_status", { job_id: indexJobId }),
+        const job = jobView(
+          await client.callTool("job_status", { job_id: indexJobId }),
         );
-        indexMsg = text.slice(0, 160);
-        if (text.includes("status=done")) {
-          indexState = "done";
-          stopIndexPoll();
-          await refreshRepos();
-        } else if (text.includes("status=cancelled")) {
-          indexState = "cancelled";
+        if (!job) return;
+        indexMsg = jobMessage(job);
+        if (job.status !== "running") {
+          indexState = job.status === "failed" ? "error" : job.status;
           stopIndexPoll();
           await refreshRepos();
         }
@@ -152,9 +146,8 @@
     };
 
     try {
-      // sync_incremental only re-indexes files changed since the last ingest —
-      // much faster than a full walk and naturally incremental + interruptible
-      // from a workflow perspective (just call it again to pick up more changes).
+      // sync_incremental brings ADRs and symbols up to date, writing only what
+      // changed.
       const text = payloadText(
         await client.callTool("sync_incremental", { repo_path: repo.path }),
       );
@@ -191,7 +184,10 @@
     deleteError = null;
 
     try {
-      const raw = await client.callTool("delete_repo", { repo_path: repo.path });
+      const raw = await client.callTool("delete_repo", {
+        repo_path: repo.path,
+        include_episodes: true,
+      });
       const payload = extractToolPayload(raw);
       const deleted =
         typeof payload === "object" &&
@@ -266,7 +262,7 @@
     <div class="connect-row">
       <input
         bind:value={endpoint}
-        placeholder="http://127.0.0.1:8444/mcp"
+        placeholder="http://127.0.0.1:8444/admin/mcp"
         on:keydown={(e) => e.key === "Enter" && connect()}
       />
       <button
@@ -442,7 +438,8 @@
               {#if confirmDeleteId === repo.id}
                 <div class="delete-confirm">
                   <p class="delete-confirm-msg">
-                    Permanently delete all indexed data for this repository?
+                    Permanently delete all data for this repository, including recorded
+                    episodes, which cannot be rebuilt from the repository?
                     <strong>This cannot be undone.</strong>
                   </p>
                   {#if deleteError}

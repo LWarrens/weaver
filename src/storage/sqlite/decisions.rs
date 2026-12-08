@@ -5,12 +5,13 @@
 
 #![allow(unused_imports)]
 
+use sqlx::SqliteConnection;
 use sqlx::{sqlite::SqlitePoolOptions, Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::domain::entities::{
     AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-    DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+    DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
 };
 use crate::error::Error;
 
@@ -21,128 +22,34 @@ impl SqliteStore {
     // Decisions
     // -----------------------------------------------------------------------
 
-    pub async fn close_decisions_for_adr(
+    /// Stop believing a decision as of `valid_to`, together with everything that
+    /// only exists because of it: its constraints, the claims about both, its
+    /// code and git links, and every temporal edge touching it or its
+    /// constraints. The one decision-closing routine (re-versioned or deleted
+    /// ADRs, retraction). Rows already closed keep their original `valid_to`.
+    /// Returns `(decisions_closed, constraints_closed)`.
+    pub async fn close_decision(
         &self,
-        adr_doc_id: Uuid,
+        decision_id: &str,
         valid_to: &str,
-    ) -> Result<(), Error> {
-        let id_str = adr_doc_id.to_string();
-        sqlx::query(
-            "UPDATE constraints SET valid_to = ? WHERE decision_id IN (SELECT id FROM decisions WHERE adr_id = ?)",
-        )
-        .bind(valid_to)
-        .bind(&id_str)
-        .execute(&self.pool)
-        .await?;
-        // Close the claims that hang off those decisions and constraints so a
-        // superseded ADR does not leave open, unverifiable claims behind.
-        sqlx::query(
-            r#"UPDATE claims SET valid_to = ?
-               WHERE valid_to IS NULL AND (
-                 (subject_type = 'decision' AND subject_id IN
-                    (SELECT id FROM decisions WHERE adr_id = ?))
-                 OR (subject_type = 'constraint' AND subject_id IN
-                    (SELECT id FROM constraints WHERE decision_id IN
-                       (SELECT id FROM decisions WHERE adr_id = ?)))
-               )"#,
-        )
-        .bind(valid_to)
-        .bind(&id_str)
-        .bind(&id_str)
-        .execute(&self.pool)
-        .await?;
-        // Close what ADR sync declared about those decisions: their code links
-        // and the defines / imposes / mentions edges. Left open, they outlive
-        // the decision and a full re-sync would never reproduce them (REQ-058).
-        sqlx::query(
-            r#"UPDATE decision_code_links SET valid_to = ?
-               WHERE valid_to IS NULL
-                 AND decision_id IN (SELECT id FROM decisions WHERE adr_id = ?)"#,
-        )
-        .bind(valid_to)
-        .bind(&id_str)
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            r#"UPDATE temporal_edges SET valid_to = ?
-               WHERE valid_to IS NULL
-                 AND edge_type IN ('defines', 'imposes', 'mentions')
-                 AND (target_id IN (SELECT id FROM decisions WHERE adr_id = ?)
-                      OR source_id IN (SELECT id FROM decisions WHERE adr_id = ?))"#,
-        )
-        .bind(valid_to)
-        .bind(&id_str)
-        .bind(&id_str)
-        .execute(&self.pool)
-        .await?;
-        sqlx::query("UPDATE decisions SET valid_to = ? WHERE adr_id = ?")
-            .bind(valid_to)
-            .bind(&id_str)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    ) -> Result<(i64, i64), Error> {
+        let mut tx = self.begin_write().await?;
+        let done = close_decision_on(&mut tx, decision_id, valid_to).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    /// Stop believing a single constraint, its claim, and the edges touching it.
+    /// Returns the number of constraints closed (0 or 1).
+    pub async fn close_constraint(&self, constraint_id: &str, valid_to: &str) -> Result<i64, Error> {
+        let mut tx = self.begin_write().await?;
+        let closed = close_constraint_on(&mut tx, constraint_id, valid_to).await?;
+        tx.commit().await?;
+        Ok(closed)
     }
 
     pub async fn insert_decision(&self, d: &Decision) -> Result<(), Error> {
-        let evidence_refs = serde_json::to_string(
-            &d.evidence_refs
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        sqlx::query(
-            r#"INSERT INTO decisions
-               (id, title, adr_id, episode_id, text, source_uri, valid_from, valid_to,
-                ingested_at, source_time, confidence, evidence_refs)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"#,
-        )
-        .bind(d.id.to_string())
-        .bind(&d.title)
-        .bind(d.adr_id.map(|id| id.to_string()))
-        .bind(d.episode_id.map(|id| id.to_string()))
-        .bind(&d.text)
-        .bind(&d.source_uri)
-        .bind(&d.valid_from)
-        .bind(&d.valid_to)
-        .bind(&d.ingested_at)
-        .bind(&d.source_time)
-        .bind(d.confidence)
-        .bind(&evidence_refs)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn insert_constraint(&self, c: &Constraint) -> Result<(), Error> {
-        let evidence_refs = serde_json::to_string(
-            &c.evidence_refs
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        sqlx::query(
-            r#"INSERT INTO constraints
-               (id, decision_id, text, source_uri, valid_from, valid_to,
-                ingested_at, source_time, confidence, evidence_refs)
-               VALUES (?,?,?,?,?,?,?,?,?,?)"#,
-        )
-        .bind(c.id.to_string())
-        .bind(c.decision_id.to_string())
-        .bind(&c.text)
-        .bind(&c.source_uri)
-        .bind(&c.valid_from)
-        .bind(&c.valid_to)
-        .bind(&c.ingested_at)
-        .bind(&c.source_time)
-        .bind(c.confidence)
-        .bind(&evidence_refs)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_decision_on(&mut *self.pool.acquire().await?, d).await
     }
 
     pub async fn find_constraint_facts_for_adr(
@@ -169,75 +76,6 @@ impl SqliteStore {
     // -----------------------------------------------------------------------
     // Decision code links
     // -----------------------------------------------------------------------
-
-    pub async fn insert_decision_code_link(&self, link: &DecisionCodeLink) -> Result<(), Error> {
-        let link_type = match link.link_type {
-            LinkType::Mentions => "mentions",
-            LinkType::AppliesTo => "applies_to",
-            LinkType::Modifies => "modifies",
-        };
-        let link_source = match link.link_source {
-            LinkSource::AdrText => "adr_text",
-            LinkSource::GitHistory => "git_history",
-            LinkSource::Inferred => "inferred",
-        };
-        let evidence_refs = serde_json::to_string(
-            &link
-                .evidence_refs
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO decision_code_links
-               (id, decision_id, file_path, symbol, link_type, link_source,
-                confidence, valid_from, valid_to, ingested_at, evidence_refs)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)"#,
-        )
-        .bind(link.id.to_string())
-        .bind(link.decision_id.to_string())
-        .bind(&link.file_path)
-        .bind(&link.symbol)
-        .bind(link_type)
-        .bind(link_source)
-        .bind(link.confidence)
-        .bind(&link.valid_from)
-        .bind(&link.valid_to)
-        .bind(&link.ingested_at)
-        .bind(&evidence_refs)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // Supersession edges
-    // -----------------------------------------------------------------------
-
-    pub async fn upsert_supersession_edge(
-        &self,
-        superseder_id: Uuid,
-        superseded_id: Uuid,
-        valid_from: &str,
-        ingested_at: &str,
-    ) -> Result<(), Error> {
-        let id = Uuid::new_v4().to_string();
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO supersession_edges
-               (id, superseder_id, superseded_id, valid_from, ingested_at, confidence, evidence_refs)
-               VALUES (?,?,?,?,?,1.0,'[]')"#,
-        )
-        .bind(&id)
-        .bind(superseder_id.to_string())
-        .bind(superseded_id.to_string())
-        .bind(valid_from)
-        .bind(ingested_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
 
     #[cfg(test)]
     pub async fn insert_test_temporal_edge(
@@ -271,68 +109,44 @@ impl SqliteStore {
     // Queries for find_decisions_for_code
     // -----------------------------------------------------------------------
 
+    /// `(decision id, file)` for every link from a decision to one of
+    /// `file_paths` believed at `valid_at`.
+    pub async fn decision_links_to_files(
+        &self,
+        file_paths: &[String],
+        valid_at: Option<&str>,
+    ) -> Result<Vec<(String, String)>, Error> {
+        let at = valid_at.unwrap_or("9999-12-31T23:59:59Z");
+        let paths = serde_json::to_string(file_paths).expect("strings serialize");
+        Ok(sqlx::query_as(
+            r#"SELECT DISTINCT decision_id, file_path FROM decision_code_links
+               WHERE file_path IN (SELECT value FROM json_each(?1))
+                 AND valid_from <= ?2 AND (valid_to IS NULL OR valid_to > ?2)
+               ORDER BY decision_id, file_path"#,
+        )
+        .bind(paths)
+        .bind(at)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Decisions linked to a file, as believed at `known_at` (default: now)
+    /// and, with `effective_at`, only those in effect by then.
     pub async fn find_decisions_for_file(
         &self,
         repo_id: Uuid,
         file_path: &str,
-        valid_at: Option<&str>,
-        temporal_mode: TemporalMode,
+        known_at: Option<&str>,
+        effective_at: Option<&str>,
     ) -> Result<Vec<DecisionSummary>, Error> {
-        let at = valid_at.unwrap_or("9999-12-31T23:59:59Z");
-        let (dcl_time_clause, decision_time_clause) = match temporal_mode {
-            TemporalMode::Event => (
-                "",
-                r#"AND COALESCE(a.effective_from, e.occurred_at, d.valid_from) <= ?
-                 AND (COALESCE(a.effective_to, d.valid_to) IS NULL OR COALESCE(a.effective_to, d.valid_to) > ?)"#,
-            ),
-            TemporalMode::Ingestion => (
-                r#"AND dcl.valid_from <= ?
-                 AND (dcl.valid_to IS NULL OR dcl.valid_to > ?)"#,
-                r#"AND d.valid_from <= ?
-                 AND (d.valid_to IS NULL OR d.valid_to > ?)"#,
-            ),
-        };
-
-        let sql = format!(
-            r#"SELECT d.id, d.text, d.valid_from, d.valid_to, d.confidence,
-                      COALESCE(a.adr_id, 'episode:' || e.id) AS adr_id,
-                      d.episode_id,
-                      COALESCE(d.title, a.title, e.source) AS title,
-                      COALESCE(a.status, 'episode') AS status
-               FROM decision_code_links dcl
-               JOIN decisions d ON d.id = dcl.decision_id
-               LEFT JOIN adr_documents a ON a.id = d.adr_id
-               LEFT JOIN episodes e ON e.id = d.episode_id
-               WHERE (a.repo_id = ? OR e.repo_id = ?)
-                 AND dcl.file_path = ?
-                 {}
-                 {}"#,
-            dcl_time_clause, decision_time_clause
-        );
-
-        let mut query = sqlx::query(&sql)
-            .bind(repo_id.to_string())
-            .bind(repo_id.to_string())
-            .bind(file_path);
-        if temporal_mode == TemporalMode::Ingestion {
-            query = query.bind(at).bind(at);
-        }
-        let rows = query.bind(at).bind(at).fetch_all(&self.pool).await?;
-
-        Ok(rows
-            .iter()
-            .map(|r| DecisionSummary {
-                id: r.get("id"),
-                adr_id: r.get("adr_id"),
-                episode_id: r.get("episode_id"),
-                title: r.get("title"),
-                status: r.get("status"),
-                text: r.get("text"),
-                valid_from: r.get("valid_from"),
-                valid_to: r.get("valid_to"),
-                confidence: r.get("confidence"),
-            })
-            .collect())
+        let ids: Vec<String> = self
+            .decision_links_to_files(&[file_path.to_string()], known_at)
+            .await?
+            .into_iter()
+            .map(|(decision, _)| decision)
+            .collect();
+        self.find_decisions_by_ids(repo_id, &ids, known_at, effective_at, 0.0)
+            .await
     }
 
     /// Relative file paths with an open link to the given decision.
@@ -350,161 +164,6 @@ impl SqliteStore {
         Ok(rows)
     }
 
-    /// Fold a duplicate episode decision into `survivor` (entity resolution after
-    /// the fact). Everything the loser carries that the survivor lacks moves over:
-    /// the constraints in `move_constraint_ids` (with their `imposes` edges), code
-    /// links to files the survivor is not already linked to, git links, and open
-    /// temporal edges. A `supports` Episode -> Decision edge records the merge,
-    /// as ingest-time dedup does. The loser is then soft-closed with its remaining
-    /// constraints and claims, exactly as `retract` would.
-    ///
-    /// The re-homing runs in one transaction. If the process dies before the
-    /// closing step the loser is still open, and re-running finds the same pair
-    /// and finishes: every step is a no-op the second time.
-    pub async fn merge_decision_into(
-        &self,
-        loser: Uuid,
-        survivor: Uuid,
-        episode_id: &str,
-        similarity: f64,
-        move_constraint_ids: &[String],
-        now: &str,
-    ) -> Result<(), Error> {
-        let (loser_s, survivor_s) = (loser.to_string(), survivor.to_string());
-        let mut tx = self.pool.begin().await?;
-
-        let has_supports: Option<(String,)> = sqlx::query_as(
-            "SELECT id FROM temporal_edges
-              WHERE edge_type = 'supports' AND source_id = ? AND target_id = ?
-                AND valid_to IS NULL LIMIT 1",
-        )
-        .bind(episode_id)
-        .bind(&survivor_s)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if has_supports.is_none() {
-            sqlx::query(
-                "INSERT INTO temporal_edges
-                   (id, edge_type, source_id, source_type, target_id, target_type,
-                    valid_from, valid_to, ingested_at, confidence, evidence_refs)
-                 VALUES (?, 'supports', ?, 'episode', ?, 'decision', ?, NULL, ?, ?, ?)",
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(episode_id)
-            .bind(&survivor_s)
-            .bind(now)
-            .bind(now)
-            .bind(similarity)
-            .bind(serde_json::to_string(&[episode_id]).unwrap())
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        for constraint_id in move_constraint_ids {
-            sqlx::query(
-                "UPDATE constraints SET decision_id = ?
-                  WHERE id = ? AND decision_id = ? AND valid_to IS NULL",
-            )
-            .bind(&survivor_s)
-            .bind(constraint_id)
-            .bind(&loser_s)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE temporal_edges SET source_id = ?
-                  WHERE edge_type = 'imposes' AND source_id = ? AND target_id = ?
-                    AND valid_to IS NULL",
-            )
-            .bind(&survivor_s)
-            .bind(&loser_s)
-            .bind(constraint_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Code links: move those to files the survivor is not linked to, close the rest.
-        sqlx::query(
-            "UPDATE decision_code_links SET decision_id = ?1
-              WHERE decision_id = ?2 AND valid_to IS NULL
-                AND file_path NOT IN (SELECT file_path FROM decision_code_links
-                                       WHERE decision_id = ?1 AND valid_to IS NULL)",
-        )
-        .bind(&survivor_s)
-        .bind(&loser_s)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE decision_code_links SET valid_to = ? WHERE decision_id = ? AND valid_to IS NULL",
-        )
-        .bind(now)
-        .bind(&loser_s)
-        .execute(&mut *tx)
-        .await?;
-
-        // Git links: `OR IGNORE` skips any the survivor already has (unique index).
-        sqlx::query(
-            "UPDATE OR IGNORE decision_git_links SET decision_id = ?
-              WHERE decision_id = ? AND valid_to IS NULL",
-        )
-        .bind(&survivor_s)
-        .bind(&loser_s)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE decision_git_links SET valid_to = ? WHERE decision_id = ? AND valid_to IS NULL",
-        )
-        .bind(now)
-        .bind(&loser_s)
-        .execute(&mut *tx)
-        .await?;
-
-        // Open temporal edges touching the loser: re-point unless the survivor
-        // already has the same edge, then close whatever is left (this includes
-        // `imposes` edges to constraints that were duplicates and get closed).
-        sqlx::query(
-            "UPDATE temporal_edges SET target_id = ?1
-              WHERE target_type = 'decision' AND target_id = ?2 AND valid_to IS NULL
-                AND edge_type != 'imposes'
-                AND NOT EXISTS (SELECT 1 FROM temporal_edges t
-                                 WHERE t.edge_type = temporal_edges.edge_type
-                                   AND t.source_id = temporal_edges.source_id
-                                   AND t.target_id = ?1 AND t.valid_to IS NULL)",
-        )
-        .bind(&survivor_s)
-        .bind(&loser_s)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE temporal_edges SET source_id = ?1
-              WHERE source_type = 'decision' AND source_id = ?2 AND valid_to IS NULL
-                AND edge_type != 'imposes'
-                AND NOT EXISTS (SELECT 1 FROM temporal_edges t
-                                 WHERE t.edge_type = temporal_edges.edge_type
-                                   AND t.source_id = ?1
-                                   AND t.target_id = temporal_edges.target_id
-                                   AND t.valid_to IS NULL)",
-        )
-        .bind(&survivor_s)
-        .bind(&loser_s)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE temporal_edges SET valid_to = ?1
-              WHERE valid_to IS NULL
-                AND ((target_type = 'decision' AND target_id = ?2)
-                  OR (source_type = 'decision' AND source_id = ?2))",
-        )
-        .bind(now)
-        .bind(&loser_s)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        self.retract_decision(loser, now).await?;
-        Ok(())
-    }
-
     pub async fn file_paths_linked_to_decision(
         &self,
         decision_id: &str,
@@ -519,21 +178,26 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// The constraints these decisions carried as believed at `known_at`
+    /// (default: now).
     pub async fn find_constraints_for_decisions(
         &self,
         decision_ids: &[String],
+        known_at: Option<&str>,
     ) -> Result<Vec<ConstraintSummary>, Error> {
         if decision_ids.is_empty() {
             return Ok(vec![]);
         }
 
+        let at = known_at.unwrap_or("9999-12-31T23:59:59Z");
         let placeholders = decision_ids
             .iter()
             .map(|_| "?")
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, decision_id, text, confidence FROM constraints WHERE decision_id IN ({})",
+            "SELECT id, decision_id, text, confidence FROM constraints
+             WHERE decision_id IN ({}) AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)",
             placeholders
         );
 
@@ -541,6 +205,7 @@ impl SqliteStore {
         for id in decision_ids {
             q = q.bind(id.as_str());
         }
+        q = q.bind(at).bind(at);
 
         let rows = q.fetch_all(&self.pool).await?;
 
@@ -554,4 +219,203 @@ impl SqliteStore {
             })
             .collect())
     }
+}
+
+pub(super) async fn close_constraint_on(
+    conn: &mut SqliteConnection,
+    constraint_id: &str,
+    valid_to: &str,
+) -> Result<i64, Error> {
+    sqlx::query(
+        "UPDATE claims SET valid_to = ? WHERE valid_to IS NULL
+           AND subject_type = 'constraint' AND subject_id = ?",
+    )
+    .bind(valid_to)
+    .bind(constraint_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE temporal_edges SET valid_to = ?1 WHERE valid_to IS NULL
+           AND (source_id = ?2 OR target_id = ?2)",
+    )
+    .bind(valid_to)
+    .bind(constraint_id)
+    .execute(&mut *conn)
+    .await?;
+    let n = sqlx::query(
+        "UPDATE constraints SET valid_to = ? WHERE id = ? AND valid_to IS NULL",
+    )
+    .bind(valid_to)
+    .bind(constraint_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected() as i64;
+    Ok(n)
+}
+
+pub(super) async fn close_decision_on(
+    conn: &mut SqliteConnection,
+    decision_id: &str,
+    valid_to: &str,
+) -> Result<(i64, i64), Error> {
+    sqlx::query(
+        r#"UPDATE claims SET valid_to = ?1
+           WHERE valid_to IS NULL AND (
+             (subject_type = 'decision' AND subject_id = ?2)
+             OR (subject_type = 'constraint' AND subject_id IN
+                 (SELECT id FROM constraints WHERE decision_id = ?2)))"#,
+    )
+    .bind(valid_to)
+    .bind(decision_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        r#"UPDATE temporal_edges SET valid_to = ?1
+           WHERE valid_to IS NULL AND (
+             source_id = ?2 OR target_id = ?2
+             OR source_id IN (SELECT id FROM constraints WHERE decision_id = ?2)
+             OR target_id IN (SELECT id FROM constraints WHERE decision_id = ?2))"#,
+    )
+    .bind(valid_to)
+    .bind(decision_id)
+    .execute(&mut *conn)
+    .await?;
+    for table in ["decision_code_links", "decision_git_links"] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET valid_to = ? WHERE decision_id = ? AND valid_to IS NULL"
+        ))
+        .bind(valid_to)
+        .bind(decision_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let constraints = sqlx::query(
+        "UPDATE constraints SET valid_to = ? WHERE decision_id = ? AND valid_to IS NULL",
+    )
+    .bind(valid_to)
+    .bind(decision_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected() as i64;
+    let decisions = sqlx::query(
+        "UPDATE decisions SET valid_to = ? WHERE id = ? AND valid_to IS NULL",
+    )
+    .bind(valid_to)
+    .bind(decision_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected() as i64;
+    Ok((decisions, constraints))
+}
+
+pub(super) async fn insert_decision_on(
+    conn: &mut SqliteConnection,
+    d: &Decision,
+) -> Result<(), Error> {
+    let evidence_refs = serde_json::to_string(
+        &d.evidence_refs
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO decisions
+           (id, title, adr_id, episode_id, text, source_uri, valid_from, valid_to,
+            ingested_at, source_time, confidence, evidence_refs)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"#,
+    )
+    .bind(d.id.to_string())
+    .bind(&d.title)
+    .bind(d.adr_id.map(|id| id.to_string()))
+    .bind(d.episode_id.map(|id| id.to_string()))
+    .bind(&d.text)
+    .bind(&d.source_uri)
+    .bind(&d.valid_from)
+    .bind(&d.valid_to)
+    .bind(&d.ingested_at)
+    .bind(&d.source_time)
+    .bind(d.confidence)
+    .bind(&evidence_refs)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn insert_constraint_on(
+    conn: &mut SqliteConnection,
+    c: &Constraint,
+) -> Result<(), Error> {
+    let evidence_refs = serde_json::to_string(
+        &c.evidence_refs
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO constraints
+           (id, decision_id, text, source_uri, valid_from, valid_to,
+            ingested_at, source_time, confidence, evidence_refs)
+           VALUES (?,?,?,?,?,?,?,?,?,?)"#,
+    )
+    .bind(c.id.to_string())
+    .bind(c.decision_id.to_string())
+    .bind(&c.text)
+    .bind(&c.source_uri)
+    .bind(&c.valid_from)
+    .bind(&c.valid_to)
+    .bind(&c.ingested_at)
+    .bind(&c.source_time)
+    .bind(c.confidence)
+    .bind(&evidence_refs)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn insert_decision_code_link_on(
+    conn: &mut SqliteConnection,
+    link: &DecisionCodeLink,
+) -> Result<(), Error> {
+    let link_type = match link.link_type {
+        LinkType::Mentions => "mentions",
+        LinkType::AppliesTo => "applies_to",
+        LinkType::Modifies => "modifies",
+    };
+    let link_source = match link.link_source {
+        LinkSource::AdrText => "adr_text",
+        LinkSource::GitHistory => "git_history",
+        LinkSource::Inferred => "inferred",
+    };
+    let evidence_refs = serde_json::to_string(
+        &link
+            .evidence_refs
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT OR IGNORE INTO decision_code_links
+           (id, decision_id, file_path, link_type, link_source,
+            confidence, valid_from, valid_to, ingested_at, evidence_refs)
+           VALUES (?,?,?,?,?,?,?,?,?,?)"#,
+    )
+    .bind(link.id.to_string())
+    .bind(link.decision_id.to_string())
+    .bind(&link.file_path)
+    .bind(link_type)
+    .bind(link_source)
+    .bind(link.confidence)
+    .bind(&link.valid_from)
+    .bind(&link.valid_to)
+    .bind(&link.ingested_at)
+    .bind(&evidence_refs)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }

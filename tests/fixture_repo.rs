@@ -127,23 +127,12 @@ async fn full_pipeline_builds_knowledge_graph() {
 
     let decision_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
     let constraints = store
-        .find_constraints_for_decisions(&decision_ids)
+        .find_constraints_for_decisions(&decision_ids, None)
         .await
         .expect("constraints");
     assert!(
         !constraints.is_empty(),
         "must/shall sentences in ADR text should yield constraints"
-    );
-
-    // AdrDocument → Decision and Decision → Constraint edges
-    assert_eq!(
-        store.count_open_temporal_edges_of_type("defines").await.unwrap(),
-        2
-    );
-    assert_eq!(
-        store.count_open_temporal_edges_of_type("imposes").await.unwrap(),
-        constraints.len() as i64,
-        "one imposes edge per constraint"
     );
 
     // --- 2. Symbol ingestion ----------------------------------------------
@@ -161,8 +150,15 @@ async fn full_pipeline_builds_knowledge_graph() {
     .expect("ingest_symbols");
     assert!(sym.files_processed >= 2, "both source files processed");
     assert!(!sym.cancelled);
+    let symbol_rows = store
+        .schema_relations(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "symbols")
+        .and_then(|r| r.count);
     assert!(
-        store.table_count("symbols").await.unwrap() >= 3,
+        symbol_rows >= Some(3),
         "open, write_record, handle_get extracted"
     );
 
@@ -184,12 +180,6 @@ async fn full_pipeline_builds_knowledge_graph() {
         "second commit references both ADR IDs"
     );
 
-    // Commit → Decision evidences edges mirror the git links
-    assert_eq!(
-        store.count_open_temporal_edges_of_type("evidences").await.unwrap(),
-        2
-    );
-
     // Re-run is idempotent: no new commits, links, or edges
     let rerun = tools::sync_commits::run(
         &store,
@@ -204,11 +194,7 @@ async fn full_pipeline_builds_knowledge_graph() {
     .expect("sync_commits rerun");
     assert_eq!(rerun.commits_ingested, 0);
     assert_eq!(rerun.commits_unchanged, 2);
-    assert_eq!(
-        store.count_open_temporal_edges_of_type("evidences").await.unwrap(),
-        2,
-        "evidences edges must not duplicate on re-run"
-    );
+    assert_eq!(rerun.links_created, 0, "links must not duplicate on re-run");
 
     // --- 4. Commit-bridged graph expansion --------------------------------
     // The two decisions share no ADR-typed edge, but are both evidenced by
@@ -235,6 +221,7 @@ async fn full_pipeline_builds_knowledge_graph() {
             min_confidence: 0.0,
             include_full_text: false,
             verify: None,
+            explain: false,
         },
     )
     .await

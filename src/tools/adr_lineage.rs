@@ -3,7 +3,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::entities::AdrDocument;
+use crate::domain::entities::{supersession_pairs, AdrDocument};
 use crate::error::Error;
 use crate::storage::SqliteStore;
 
@@ -78,26 +78,30 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     let mut warnings = Vec::new();
 
     let root_doc = store
-        .find_adr_by_adr_id_flex(repo.id, &params.adr_id)
+        .find_current_adr_by_id(repo.id, &params.adr_id)
         .await?;
 
     let (root_node, superseded, superseded_by) = if let Some(doc) = root_doc {
-        let preds = store
-            .get_supersession_predecessors(doc.id, params.max_hops)
-            .await?;
-        let succs = store
-            .get_supersession_successors(doc.id, params.max_hops)
-            .await?;
-
-        let root = adr_to_node(doc);
-        let superseded = preds.into_iter().map(adr_to_node).collect();
-        let superseded_by = succs.into_iter().map(adr_to_node).collect();
-        (root, superseded, superseded_by)
+        let adrs = store.list_current_adrs(repo.id).await?;
+        let pairs = supersession_pairs(&adrs);
+        let by_id = |id: &str| adrs.iter().find(|a| a.adr_id == id).cloned();
+        let preds = walk(&doc.adr_id, &pairs, params.max_hops, |(newer, older), at| {
+            (newer == at).then_some(older)
+        });
+        let succs = walk(&doc.adr_id, &pairs, params.max_hops, |(newer, older), at| {
+            (older == at).then_some(newer)
+        });
+        for missing in preds.iter().chain(&succs).filter(|id| by_id(id).is_none()) {
+            warnings.push(format!("{missing} is referenced by supersession but not indexed"));
+        }
+        let superseded = preds.iter().filter_map(|id| by_id(id)).map(adr_to_node).collect();
+        let superseded_by = succs.iter().filter_map(|id| by_id(id)).map(adr_to_node).collect();
+        (adr_to_node(doc), superseded, superseded_by)
     } else {
         warnings.push(format!(
             "ADR '{}' not found in repository",
@@ -119,6 +123,37 @@ pub async fn run(
         superseded_by,
         warnings,
     })
+}
+
+/// Breadth-first walk over supersession pairs from `start`, following `step`,
+/// up to `max_hops`. Returns ADR ids in discovery order, excluding `start`.
+fn walk<'a>(
+    start: &str,
+    pairs: &'a [(String, String)],
+    max_hops: usize,
+    step: impl Fn((&'a str, &'a str), &str) -> Option<&'a str>,
+) -> Vec<String> {
+    let mut seen: Vec<String> = vec![start.to_string()];
+    let mut frontier: Vec<String> = vec![start.to_string()];
+    for _ in 0..max_hops {
+        let mut next = Vec::new();
+        for at in &frontier {
+            for (a, b) in pairs {
+                if let Some(id) = step((a.as_str(), b.as_str()), at) {
+                    if !seen.iter().any(|s| s == id) {
+                        seen.push(id.to_string());
+                        next.push(id.to_string());
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    seen.remove(0);
+    seen
 }
 
 fn adr_to_node(doc: AdrDocument) -> LineageNode {
@@ -190,31 +225,23 @@ mod tests {
             .await
             .expect("repo");
 
-        let adr1 = make_adr(repo.id, "ADR-0001", "Use SQLite", AdrStatus::Superseded);
+        // ADR-0001 states it is superseded by ADR-0002 ("ADR-2" spelling);
+        // ADR-0003 states it supersedes ADR-0002. Both directions count.
+        let mut adr1 = make_adr(repo.id, "ADR-0001", "Use SQLite", AdrStatus::Superseded);
+        adr1.superseded_by = Some("ADR-2".to_string());
         let adr2 = make_adr(repo.id, "ADR-0002", "Use PostgreSQL", AdrStatus::Superseded);
-        let adr3 = make_adr(repo.id, "ADR-0003", "Use DuckDB", AdrStatus::Accepted);
+        let mut adr3 = make_adr(repo.id, "ADR-0003", "Use DuckDB", AdrStatus::Accepted);
+        adr3.supersedes = vec!["ADR-0002".to_string()];
 
         store.insert_adr(&adr1).await.expect("insert adr1");
         store.insert_adr(&adr2).await.expect("insert adr2");
         store.insert_adr(&adr3).await.expect("insert adr3");
 
-        let now = "2024-01-01T00:00:00Z";
-        // ADR-0002 supersedes ADR-0001
-        store
-            .upsert_supersession_edge(adr2.id, adr1.id, now, now)
-            .await
-            .expect("edge 2->1");
-        // ADR-0003 supersedes ADR-0002
-        store
-            .upsert_supersession_edge(adr3.id, adr2.id, now, now)
-            .await
-            .expect("edge 3->2");
-
         let result = run(
             &store,
             AdrLineageParams {
                 repo_path: repo_path_str.to_string(),
-                adr_id: "ADR-0002".to_string(),
+                adr_id: "2".to_string(),
                 max_hops: 10,
             },
         )
@@ -234,6 +261,16 @@ mod tests {
         let store = test_store().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let repo_path = dir.path().canonicalize().expect("canonicalize");
+
+        // An empty repository that has been registered, as any ingest does.
+
+        store
+
+            .upsert_repository(&dunce::canonicalize(&repo_path).unwrap().to_string_lossy(), None)
+
+            .await
+
+            .unwrap();
 
         let result = run(
             &store,

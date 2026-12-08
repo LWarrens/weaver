@@ -14,10 +14,7 @@ const CONFIG_ENV_VARS: &[&str] = &[
     "WEAVER_BIND",
     "WEAVER_INDEX_REPO",
     "WEAVER_INDEX_PATTERN",
-    "WEAVER_LLM_PROVIDER",
-    "WEAVER_LLM_MODEL",
-    "WEAVER_LLM_URL",
-    "WEAVER_LLM_API_KEY",
+    "WEAVER_SURFACE",
     "WEAVER_EMBEDDING_PROVIDER",
     "WEAVER_EMBEDDING_URL",
     "WEAVER_EMBEDDING_MODEL",
@@ -53,21 +50,10 @@ struct Args {
     #[arg(long, env = "WEAVER_INDEX_PATTERN")]
     index_pattern: Option<String>,
 
-    /// LLM provider used by record_decision_episode fact extraction.
-    #[arg(long, env = "WEAVER_LLM_PROVIDER")]
-    llm_provider: Option<String>,
-
-    /// LLM model used by record_decision_episode fact extraction.
-    #[arg(long, env = "WEAVER_LLM_MODEL")]
-    llm_model: Option<String>,
-
-    /// Base URL for the LLM provider (e.g. http://127.0.0.1:1234 for LM Studio).
-    #[arg(long, env = "WEAVER_LLM_URL")]
-    llm_url: Option<String>,
-
-    /// API key for the LLM provider (e.g. WEAVER_LLM_API_KEY for LM Studio/OpenAI).
-    #[arg(long, env = "WEAVER_LLM_API_KEY")]
-    llm_api_key: Option<String>,
+    /// Tools a stdio server offers: `agent` (the seven of ordinary engineering work, the default)
+    /// or `full` (every tool). The daemon serves both: `/mcp` and `/admin/mcp`.
+    #[arg(long, env = "WEAVER_SURFACE")]
+    surface: Option<String>,
 
     /// Embedding provider: "lmstudio", "ollama", or "openai".
     #[arg(long, env = "WEAVER_EMBEDDING_PROVIDER")]
@@ -90,10 +76,16 @@ struct FileConfig {
     bind: Option<String>,
     index_repo: Option<PathBuf>,
     index_pattern: Option<String>,
+    surface: Option<String>,
     projects: Vec<ProjectConfig>,
+    /// Removed with episode fact extraction. Still accepted so an existing config file starts.
+    #[allow(dead_code)]
     llm_provider: Option<String>,
+    #[allow(dead_code)]
     llm_model: Option<String>,
+    #[allow(dead_code)]
     llm_url: Option<String>,
+    #[allow(dead_code)]
     llm_api_key: Option<String>,
     embedding_provider: Option<String>,
     embedding_url: Option<String>,
@@ -120,11 +112,8 @@ struct EffectiveConfig {
     db: PathBuf,
     daemon: bool,
     bind: String,
+    surface: String,
     index_jobs: Vec<IndexJob>,
-    llm_provider: Option<String>,
-    llm_model: Option<String>,
-    llm_url: Option<String>,
-    llm_api_key: Option<String>,
     embedding_provider: Option<String>,
     embedding_url: Option<String>,
     embedding_model: Option<String>,
@@ -157,11 +146,8 @@ impl EffectiveConfig {
                 .bind
                 .or(file.bind)
                 .unwrap_or_else(|| DEFAULT_BIND.into()),
+            surface: args.surface.or(file.surface).unwrap_or_else(|| "agent".into()),
             index_jobs,
-            llm_provider: args.llm_provider.or(file.llm_provider),
-            llm_model: args.llm_model.or(file.llm_model),
-            llm_url: args.llm_url.or(file.llm_url),
-            llm_api_key: args.llm_api_key.or(file.llm_api_key),
             embedding_provider: args.embedding_provider.or(file.embedding_provider),
             embedding_url: args.embedding_url.or(file.embedding_url),
             embedding_model: args.embedding_model.or(file.embedding_model),
@@ -184,18 +170,6 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?;
     let config = EffectiveConfig::from_sources(args, file_config)?;
 
-    if let Some(provider) = &config.llm_provider {
-        std::env::set_var("WEAVER_LLM_PROVIDER", provider);
-    }
-    if let Some(model) = &config.llm_model {
-        std::env::set_var("WEAVER_LLM_MODEL", model);
-    }
-    if let Some(url) = &config.llm_url {
-        std::env::set_var("WEAVER_LLM_URL", url);
-    }
-    if let Some(key) = &config.llm_api_key {
-        std::env::set_var("WEAVER_LLM_API_KEY", key);
-    }
     if let Some(p) = &config.embedding_provider {
         std::env::set_var("WEAVER_EMBEDDING_PROVIDER", p);
     }
@@ -251,7 +225,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::info!("weaver ready");
         use rmcp::ServiceExt;
-        let srv = server::ArchServer::new(store);
+        let surface = server::Surface::parse(&config.surface)
+            .ok_or_else(|| anyhow::anyhow!("--surface must be `agent` or `full`, got `{}`", config.surface))?;
+        let srv = server::ArchServer::new(store, surface);
         let service = srv.serve((tokio::io::stdin(), tokio::io::stdout())).await?;
         service.waiting().await?;
     }
@@ -287,10 +263,7 @@ fn has_cli_config_args(raw_args: &[OsString]) -> bool {
                     | "--bind"
                     | "--index-repo"
                     | "--index-pattern"
-                    | "--llm-provider"
-                    | "--llm-model"
-                    | "--llm-url"
-                    | "--llm-api-key"
+                    | "--surface"
                     | "--embedding-provider"
                     | "--embedding-url"
                     | "--embedding-model"
@@ -299,10 +272,7 @@ fn has_cli_config_args(raw_args: &[OsString]) -> bool {
                 || arg.starts_with("--bind=")
                 || arg.starts_with("--index-repo=")
                 || arg.starts_with("--index-pattern=")
-                || arg.starts_with("--llm-provider=")
-                || arg.starts_with("--llm-model=")
-                || arg.starts_with("--llm-url=")
-                || arg.starts_with("--llm-api-key=")
+                || arg.starts_with("--surface=")
                 || arg.starts_with("--embedding-provider=")
                 || arg.starts_with("--embedding-url=")
                 || arg.starts_with("--embedding-model=")
@@ -360,14 +330,31 @@ mod tests {
             bind: None,
             index_repo: None,
             index_pattern: None,
-            llm_provider: None,
-            llm_model: None,
-            llm_url: None,
-            llm_api_key: None,
+            surface: None,
             embedding_provider: None,
             embedding_url: None,
             embedding_model: None,
         }
+    }
+
+    #[test]
+    fn a_config_file_written_for_an_earlier_version_still_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".weaver.yaml");
+        std::fs::write(
+            &path,
+            "db: ./arch.db
+llm_provider: lmstudio
+llm_url: http://localhost:1234
+llm_model: m
+llm_api_key: k
+surface: full
+",
+        )
+        .unwrap();
+        let file = load_file_config(&path).expect("old llm_* keys are ignored, not rejected");
+        let effective = EffectiveConfig::from_sources(args(), Some(file)).unwrap();
+        assert_eq!(effective.surface, "full");
     }
 
     #[test]
@@ -401,12 +388,12 @@ mod tests {
         let mut parsed_args = args();
         parsed_args.db = Some(PathBuf::from("cli.db"));
         parsed_args.bind = Some("127.0.0.1:9000".into());
-        parsed_args.llm_model = Some("cli-model".into());
+        parsed_args.embedding_model = Some("cli-model".into());
 
         let config = FileConfig {
             db: Some(PathBuf::from("file.db")),
             bind: Some("127.0.0.1:8444".into()),
-            llm_model: Some("file-model".into()),
+            embedding_model: Some("file-model".into()),
             ..Default::default()
         };
 
@@ -414,6 +401,6 @@ mod tests {
 
         assert_eq!(effective.db, PathBuf::from("cli.db"));
         assert_eq!(effective.bind, "127.0.0.1:9000");
-        assert_eq!(effective.llm_model.as_deref(), Some("cli-model"));
+        assert_eq!(effective.embedding_model.as_deref(), Some("cli-model"));
     }
 }

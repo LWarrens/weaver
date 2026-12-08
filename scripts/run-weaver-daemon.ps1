@@ -21,10 +21,6 @@ param(
     [string]$EmbeddingProvider = $env:WEAVER_EMBEDDING_PROVIDER ?? 'lmstudio',
     [string]$EmbeddingUrl      = $env:WEAVER_EMBEDDING_URL      ?? 'http://localhost:1234',
     [string]$EmbeddingModel    = $env:WEAVER_EMBEDDING_MODEL    ?? 'text-embedding-harrier-oss-v1-270m',
-    [string]$LlmProvider       = $env:WEAVER_LLM_PROVIDER       ?? 'lmstudio',
-    [string]$LlmUrl            = $env:WEAVER_LLM_URL            ?? 'http://localhost:1234',
-    [string]$LlmModel          = $env:WEAVER_LLM_MODEL          ?? 'ternary-bonsai-8b',
-    [string]$LlmApiKey         = $env:WEAVER_LLM_API_KEY        ?? 'lm-studio',
     [string]$LogDir
 )
 
@@ -60,11 +56,7 @@ if (Test-Path $configFile) {
         '--daemon', '--bind', $Bind,
         '--embedding-provider', $EmbeddingProvider,
         '--embedding-url', $EmbeddingUrl,
-        '--embedding-model', $EmbeddingModel,
-        '--llm-provider', $LlmProvider,
-        '--llm-url', $LlmUrl,
-        '--llm-model', $LlmModel,
-        '--llm-api-key', $LlmApiKey
+        '--embedding-model', $EmbeddingModel
     )
 }
 

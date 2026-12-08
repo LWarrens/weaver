@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-    DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+    DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
 };
 use crate::error::Error;
 
@@ -35,48 +35,6 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Persist a packed f32 embedding blob for a constraint row.
-    pub async fn update_constraint_embedding(
-        &self,
-        constraint_id: Uuid,
-        embedding: &[u8],
-    ) -> Result<(), Error> {
-        sqlx::query("UPDATE constraints SET embedding = ? WHERE id = ?")
-            .bind(embedding)
-            .bind(constraint_id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Persist a packed f32 embedding blob for a symbol row.
-    pub async fn update_symbol_embedding(
-        &self,
-        symbol_id: Uuid,
-        embedding: &[u8],
-    ) -> Result<(), Error> {
-        sqlx::query("UPDATE symbols SET embedding = ? WHERE id = ?")
-            .bind(embedding)
-            .bind(symbol_id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Persist a packed f32 embedding blob for an episode row.
-    pub async fn update_episode_embedding(
-        &self,
-        episode_id: Uuid,
-        embedding: &[u8],
-    ) -> Result<(), Error> {
-        sqlx::query("UPDATE episodes SET embedding = ? WHERE id = ?")
-            .bind(embedding)
-            .bind(episode_id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// Persist a packed f32 embedding blob for a commit row.
     pub async fn update_commit_embedding(
         &self,
@@ -86,34 +44,6 @@ impl SqliteStore {
         sqlx::query("UPDATE commits SET embedding = ? WHERE id = ?")
             .bind(embedding)
             .bind(commit_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Persist a packed f32 embedding blob for a pull_request row.
-    pub async fn update_pull_request_embedding(
-        &self,
-        pr_id: &str,
-        embedding: &[u8],
-    ) -> Result<(), Error> {
-        sqlx::query("UPDATE pull_requests SET embedding = ? WHERE id = ?")
-            .bind(embedding)
-            .bind(pr_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Persist a packed f32 embedding blob for an entity_node row.
-    pub async fn update_entity_node_embedding(
-        &self,
-        node_id: Uuid,
-        embedding: &[u8],
-    ) -> Result<(), Error> {
-        sqlx::query("UPDATE entity_nodes SET embedding = ? WHERE id = ?")
-            .bind(embedding)
-            .bind(node_id.to_string())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -147,54 +77,6 @@ impl SqliteStore {
             .collect()
     }
 
-    /// Fetch all constraints missing an embedding for a repository.
-    pub async fn fetch_constraints_without_embeddings(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<Vec<(Uuid, String)>, Error> {
-        let repo_id_str = repo_id.to_string();
-        let rows = sqlx::query(
-            r#"SELECT c.id, c.text
-               FROM constraints c
-               JOIN decisions d ON d.id = c.decision_id
-               LEFT JOIN adr_documents a ON a.id = d.adr_id
-               LEFT JOIN episodes e ON e.id = d.episode_id
-               WHERE (a.repo_id = ? OR e.repo_id = ?)
-                 AND c.embedding IS NULL"#,
-        )
-        .bind(&repo_id_str)
-        .bind(&repo_id_str)
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter()
-            .map(|r| {
-                let id: String = r.get("id");
-                Ok((Uuid::parse_str(&id).map_err(|_| anyhow::anyhow!("invalid uuid in storage"))?, r.get("text")))
-            })
-            .collect()
-    }
-
-    /// Fetch all episodes missing an embedding for a repository.
-    pub async fn fetch_episodes_without_embeddings(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<Vec<(Uuid, String)>, Error> {
-        let rows = sqlx::query(
-            "SELECT id, content FROM episodes WHERE repo_id = ? AND embedding IS NULL",
-        )
-        .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter()
-            .map(|r| {
-                let id: String = r.get("id");
-                Ok((Uuid::parse_str(&id).map_err(|_| anyhow::anyhow!("invalid uuid in storage"))?, r.get("content")))
-            })
-            .collect()
-    }
-
     /// Fetch all commits missing an embedding for a repository.
     pub async fn fetch_commits_without_embeddings(
         &self,
@@ -211,88 +93,6 @@ impl SqliteStore {
             .map(|r| {
                 let id: String = r.get("id");
                 Ok((Uuid::parse_str(&id).map_err(|_| anyhow::anyhow!("invalid uuid in storage"))?, r.get("message")))
-            })
-            .collect()
-    }
-
-    /// Fetch all pull requests missing an embedding for a repository, as
-    /// `(id, text)` where `text` is the stored title and body. Used by embed_all.
-    ///
-    /// GitHub review bodies are folded into the text embedded at ingest time
-    /// (`sync_prs`) but are not persisted, so a backfilled PR embeds title and
-    /// body only.
-    pub async fn fetch_pull_requests_without_embeddings(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<Vec<(String, String)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT id, title, body FROM pull_requests
-               WHERE repo_id = ? AND embedding IS NULL"#,
-        )
-        .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .iter()
-            .map(|r| {
-                let title: Option<String> = r.get("title");
-                let body: Option<String> = r.get("body");
-                let text = [title, body]
-                    .into_iter()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (r.get("id"), text)
-            })
-            .collect())
-    }
-
-    /// Fetch all symbols missing an embedding for a repository.
-    pub async fn fetch_symbols_without_embeddings(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<Vec<(Uuid, String)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT s.id, s.name
-               FROM symbols s
-               JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ? AND s.embedding IS NULL"#,
-        )
-        .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter()
-            .map(|r| {
-                let id: String = r.get("id");
-                Ok((Uuid::parse_str(&id).map_err(|_| anyhow::anyhow!("invalid uuid in storage"))?, r.get("name")))
-            })
-            .collect()
-    }
-
-    /// Fetch all entity nodes missing an embedding for a repository. Used by embed_all.
-    pub async fn fetch_entity_nodes_without_embeddings(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<Vec<(Uuid, String)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT id, canonical_name
-               FROM entity_nodes
-               WHERE repo_id = ? AND embedding IS NULL AND valid_to IS NULL"#,
-        )
-        .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| {
-                let id: String = r.get("id");
-                Ok((
-                    Uuid::parse_str(&id)
-                        .map_err(|_| anyhow::anyhow!("invalid uuid in storage"))?,
-                    r.get("canonical_name"),
-                ))
             })
             .collect()
     }
@@ -328,24 +128,13 @@ impl SqliteStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
+        let mut decisions: Vec<(DecisionSummary, Option<Vec<u8>>)> = rows
             .iter()
-            .map(|r| {
-                let summary = DecisionSummary {
-                    id: r.get("id"),
-                    adr_id: r.get("adr_id"),
-                    episode_id: r.get("episode_id"),
-                    title: r.get("title"),
-                    status: r.get("status"),
-                    text: r.get("text"),
-                    valid_from: r.get("valid_from"),
-                    valid_to: r.get("valid_to"),
-                    confidence: r.get("confidence"),
-                };
-                let blob: Option<Vec<u8>> = r.get("embedding");
-                (summary, blob)
-            })
-            .collect())
+            .map(|r| (decision_summary(r), r.get("embedding")))
+            .collect();
+        self.mark_superseded(repo_id, valid_at, None, decisions.iter_mut().map(|d| &mut d.0))
+            .await?;
+        Ok(decisions)
     }
 
     /// Return all active decisions for a repository (used by inspect_change to check all constraints).
@@ -377,20 +166,10 @@ impl SqliteStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .iter()
-            .map(|r| DecisionSummary {
-                id: r.get("id"),
-                adr_id: r.get("adr_id"),
-                episode_id: r.get("episode_id"),
-                title: r.get("title"),
-                status: r.get("status"),
-                text: r.get("text"),
-                valid_from: r.get("valid_from"),
-                valid_to: r.get("valid_to"),
-                confidence: r.get("confidence"),
-            })
-            .collect())
+        let mut decisions: Vec<DecisionSummary> = rows.iter().map(decision_summary).collect();
+        self.mark_superseded(repo_id, valid_at, None, &mut decisions)
+            .await?;
+        Ok(decisions)
     }
 
     /// Return the next sequential ADR number for a repository (max existing + 1).

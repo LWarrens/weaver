@@ -68,7 +68,7 @@ pub async fn run(
         })?;
     }
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     let (nodes, edges) = if let Some(ref focus) = params.focus_symbol {
         store
@@ -102,6 +102,14 @@ pub async fn run(
         }
     }
 
+    warnings.extend(crate::tools::freshness::graph_behind_warning(store, repo.id).await?);
+    let unsettled = store.count_unsettled_edges(repo.id, valid_at).await?;
+    if unsettled > 0 {
+        warnings.push(format!(
+            "{unsettled} symbol relationships in the repository did not resolve to one symbol and are not drawn; trace_call_path names their candidates"
+        ));
+    }
+
     Ok(GetGraphSnapshotResult {
         repo_path: repo_path_str.to_string(),
         nodes,
@@ -122,6 +130,16 @@ mod tests {
             .expect("store");
         store.run_migrations().await.expect("migrations");
         let store = Arc::new(store);
+
+        // An empty repository that has been registered, as any ingest does.
+
+        store
+
+            .upsert_repository(&dunce::canonicalize(dir.path()).unwrap().to_string_lossy(), None)
+
+            .await
+
+            .unwrap();
 
         let result = run(
             &store,

@@ -1,0 +1,7 @@
+# Task: record the session's knowledge in Weaver
+
+You worked on the build integration of the Weaver repository (a checkout at `@SCRATCH@/eval/mem/snap-D`) and your session ends now. Another engineer, who has not seen this conversation, will continue in fresh sessions and has Weaver available. Your notes from the session are in `@SCRATCH@/eval/mem/notes-authoring.md`.
+
+Weaver is reachable through `bash @SCRATCH@/eval/mem/wvD.sh <tool> '<json arguments>'` (`repo_path` is filled in; `--tools` lists the tools); guide: `@SCRATCH@/eval/mem/SKILL.md` (written before a change: **`query` now also searches the text of recorded episodes and returns matching passages with their source, uri and line range; text recorded in an episode no longer has to be turned into decisions to be found**). Its database is new and empty. Use Weaver's own tools to preserve everything in the notes that a later engineer would need to avoid repeating work, keeping what is established separate from what is a decision, a preference or a rejected approach, and saying where each came from and what could make it stale. Record only what is worth the effort of recording: how you structure it is your decision. Do not add facts that are not in the notes; do not change any repository file; no direct database access. You may read the repository. Where a tool cannot hold something, say so in your reply.
+
+Finish by replying in at most five sentences, naming what you could not represent.

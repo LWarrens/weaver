@@ -87,50 +87,19 @@ pub async fn verify_anchor(
     now: &str,
 ) -> AnchorVerification {
     let v = match anchor.identity.source_kind {
-        AnchorSource::Episode | AnchorSource::Pr => Verdict {
+        AnchorSource::Episode => Verdict {
             edit_class: EditClass::Unchanged,
             freshness: Freshness::Fresh,
             relocated: None,
             similarity: None,
             detail: "immutable source".to_string(),
         },
-        AnchorSource::Commit => verify_commit(repo_path, &anchor.identity.source_uri),
         AnchorSource::Adr => verify_adr(repo_path, anchor),
         AnchorSource::SourceFile | AnchorSource::Symbol => {
             verify_code(store, repo_id, repo_path, anchor).await
         }
     };
     verdict(v, anchor, head, now)
-}
-
-fn verify_commit(repo_path: &Path, sha: &str) -> Verdict {
-    let present = git2::Repository::open(repo_path)
-        .ok()
-        .and_then(|repo| {
-            let target = repo.revparse_single(sha).ok()?.id();
-            let head = repo.head().ok()?.peel_to_commit().ok()?.id();
-            let mut walk = repo.revwalk().ok()?;
-            walk.push(head).ok()?;
-            Some(walk.filter_map(|o| o.ok()).any(|oid| oid == target))
-        })
-        .unwrap_or(false);
-    if present {
-        Verdict {
-            edit_class: EditClass::Unchanged,
-            freshness: Freshness::Fresh,
-            relocated: None,
-            similarity: None,
-            detail: "commit in history".to_string(),
-        }
-    } else {
-        Verdict {
-            edit_class: EditClass::Deleted,
-            freshness: Freshness::Stale,
-            relocated: None,
-            similarity: None,
-            detail: format!("commit {sha} not in history of HEAD"),
-        }
-    }
 }
 
 fn verify_adr(repo_path: &Path, anchor: &EvidenceAnchor) -> Verdict {
@@ -148,6 +117,7 @@ fn verify_adr(repo_path: &Path, anchor: &EvidenceAnchor) -> Verdict {
         "Decision" => parsed.decision,
         "Consequences" => parsed.consequences,
         "Context" => parsed.context,
+        "Constraints" => parsed.constraints_section,
         _ => None,
     };
     let Some(section_text) = section_text else {
@@ -166,8 +136,8 @@ async fn verify_code(
     let (file_path, span): (String, Option<(u32, u32)>) = match &anchor.locator {
         Locator::SymbolQn { qn } => {
             let bare = qn.rsplit("::").next().unwrap_or(qn);
-            match store.resolve_symbol_span(repo_id, bare).await {
-                Ok(Some((f, s, e))) => (f, Some((s, e))),
+            match store.symbols_named(repo_id, bare, None).await.as_deref() {
+                Ok([only]) => (only.file.clone(), only.line_span()),
                 _ => (anchor.identity.source_uri.clone(), None),
             }
         }

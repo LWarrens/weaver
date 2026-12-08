@@ -106,7 +106,8 @@ pub async fn run(
 
     // --- DB consistency checks (only when the ADR has an ID) ----------------
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    // A repository with no index yet has no ADRs to conflict with.
+    let repo_id = store.lookup_repository(repo_path_str).await?.map(|r| r.id);
 
     if let Some(ref adr_id) = parsed.adr_id {
         // Duplicate ID check
@@ -117,7 +118,11 @@ pub async fn run(
             .map(|s| s.replace('\\', "/"))
             .unwrap_or_default();
 
-        if let Some(existing) = store.find_adr_by_adr_id_flex(repo.id, adr_id).await? {
+        let existing = match repo_id {
+            Some(id) => store.find_current_adr_by_id(id, adr_id).await?,
+            None => None,
+        };
+        if let Some(existing) = existing {
             let doc_rel = existing.source_uri.replace('\\', "/");
             if doc_rel != relative_path {
                 errors.push(format!(
@@ -128,7 +133,10 @@ pub async fn run(
 
         // Supersession chain checks
         for sup_id in &parsed.supersedes {
-            let found = store.find_adr_by_adr_id_flex(repo.id, sup_id).await?;
+            let found = match repo_id {
+                Some(id) => store.find_current_adr_by_id(id, sup_id).await?,
+                None => None,
+            };
             if found.is_none() {
                 warnings.push(format!(
                     "supersedes '{sup_id}' but that ADR is not in the index — \
@@ -138,7 +146,10 @@ pub async fn run(
         }
 
         if let Some(ref sup_by) = parsed.superseded_by {
-            let found = store.find_adr_by_adr_id_flex(repo.id, sup_by).await?;
+            let found = match repo_id {
+                Some(id) => store.find_current_adr_by_id(id, sup_by).await?,
+                None => None,
+            };
             if found.is_none() {
                 warnings.push(format!(
                     "superseded_by '{sup_by}' but that ADR is not in the index"

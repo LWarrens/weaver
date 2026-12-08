@@ -1,6 +1,6 @@
 //! `verify_claims` — full anchor / verification / disposition / completeness
 //! detail for the claims of an ADR, decision, or file. The debugging counterpart
-//! to the inline freshness manifest, as `explain_answer` is to `query`.
+//! to the inline freshness manifest, as `explain: true` is to `query`.
 
 use std::sync::Arc;
 
@@ -8,11 +8,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::entities::TemporalMode;
 use crate::error::Error;
+use crate::storage::sqlite::symbol_files;
 use crate::storage::SqliteStore;
 use crate::tools::freshness::{
-    build_manifest, claim_disposition, resolve_claim_states, view_hash, VerifyMode,
+    build_manifest, claim_disposition, resolve_claim_states, VerifyMode,
 };
 use crate::tools::verify_evidence::resolve_head;
 
@@ -32,7 +32,7 @@ pub struct VerifyClaimsParams {
     /// Symbol name.
     #[serde(default)]
     pub symbol: Option<String>,
-    /// Verification mode: `cached` (default), `fresh`, `skip`.
+    /// Verification mode: `fresh` (default) or `skip`.
     #[serde(default)]
     pub verify: Option<String>,
 }
@@ -84,7 +84,7 @@ pub async fn run(
         field: "repo_path",
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     let mode = VerifyMode::parse(params.verify.as_deref());
     let mut warnings = Vec::new();
@@ -99,7 +99,7 @@ pub async fn run(
             store.claim_ids_for_decisions(&[id]).await?,
         )
     } else if let Some(adr) = &params.adr_id {
-        match store.find_adr_by_adr_id(repo.id, adr).await? {
+        match store.find_current_adr_by_id(repo.id, adr).await? {
             Some(doc) => (
                 format!("adr:{adr}"),
                 store.claim_ids_for_adr_doc(doc.id).await?,
@@ -111,7 +111,7 @@ pub async fn run(
         }
     } else if let Some(file) = &params.file {
         let decisions = store
-            .find_decisions_for_file(repo.id, file, None, TemporalMode::Event)
+            .find_decisions_for_file(repo.id, file, None, None)
             .await?;
         let ids = decision_uuids(&decisions);
         (
@@ -119,11 +119,11 @@ pub async fn run(
             store.claim_ids_for_decisions(&ids).await?,
         )
     } else if let Some(symbol) = &params.symbol {
-        let files = store.find_files_with_symbol(repo.id, symbol, None).await?;
+        let files = symbol_files(&store.symbols_named(repo.id, symbol, None).await?);
         let mut ids = Vec::new();
         for f in &files {
             let decisions = store
-                .find_decisions_for_file(repo.id, f, None, TemporalMode::Event)
+                .find_decisions_for_file(repo.id, f, None, None)
                 .await?;
             ids.extend(decision_uuids(&decisions));
         }
@@ -143,7 +143,7 @@ pub async fn run(
     let head = resolve_head(&repo_path);
     let now = chrono::Utc::now().to_rfc3339();
     let states = resolve_claim_states(
-        store, repo.id, &repo_path, &head, &claim_ids, mode, &now,
+        store, repo.id, &repo_path, &head, &claim_ids, &now,
     )
     .await?;
 
@@ -185,8 +185,6 @@ pub async fn run(
         store,
         repo.id,
         &repo_path,
-        "verify_claims",
-        &view_hash("verify_claims", &target),
         &claim_ids,
         mode,
     )

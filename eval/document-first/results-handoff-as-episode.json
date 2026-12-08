@@ -1,0 +1,90 @@
+{
+ "label": "the Markdown handoff recorded as one episode, no decisions",
+ "rows": [
+  {
+   "item": "N1 qualify never exclude",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4292,
+   "passages": 3,
+   "passage_bytes": 2645
+  },
+  {
+   "item": "N2 why absence is not evidence",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4336,
+   "passages": 3,
+   "passage_bytes": 2703
+  },
+  {
+   "item": "N3a rejected: exclusion where safe",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4465,
+   "passages": 3,
+   "passage_bytes": 2861
+  },
+  {
+   "item": "N3b rejected: manifest epoch",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 1625,
+   "passages": 1,
+   "passage_bytes": 688
+  },
+  {
+   "item": "N3c rejected: generic provider",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 2133,
+   "passages": 2,
+   "passage_bytes": 858
+  },
+  {
+   "item": "N4 observations kept as made",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 5338,
+   "passages": 4,
+   "passage_bytes": 3382
+  },
+  {
+   "item": "N5 bazel capture invariants",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 4569,
+   "passages": 3,
+   "passage_bytes": 2935
+  },
+  {
+   "item": "N6 no earlier topology",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 6093,
+   "passages": 5,
+   "passage_bytes": 3819
+  },
+  {
+   "item": "N7 maintainer preferences",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 1501,
+   "passages": 1,
+   "passage_bytes": 521
+  },
+  {
+   "item": "N8 sandbox bazel caveat",
+   "decision_hit": false,
+   "passage_hit": true,
+   "bytes": 1696,
+   "passages": 1,
+   "passage_bytes": 762
+  }
+ ],
+ "found_by_decisions": 0,
+ "found_by_passages": 10,
+ "found_by_either": 10,
+ "of": 10,
+ "mean_bytes": 3604
+}

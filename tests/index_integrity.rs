@@ -264,6 +264,8 @@ async fn unindexed_symbol_lane_is_not_audited() {
     let (_td, repo) = symbol_repo();
     let store = store().await;
     fs::write(repo.join("src/util.rs"), "pub fn helper() {}\n").unwrap();
+    // The repository is known (its ADR lane synced) but was never symbol-indexed.
+    sync(&store, &repo).await;
 
     let res = oracle(&store, &repo).await;
     let sym = lane(&res, "symbol");
@@ -529,4 +531,77 @@ async fn imports_of_a_newly_ignored_file_go_unresolved() {
     fs::write(repo.join(".archignore"), "/lib.js\n").unwrap();
     ingest(&store, &repo).await;
     assert_symbol_lane_clean(&store, &repo).await;
+}
+
+fn commit_all(repo: &std::path::Path, message: &str) {
+    let git = git2::Repository::open(repo).unwrap();
+    let sig = git2::Signature::now("t", "t@t").unwrap();
+    let mut index = git.index().unwrap();
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.update_all(["*"].iter(), None).unwrap();
+    index.write().unwrap();
+    let tree = git.find_tree(index.write_tree().unwrap()).unwrap();
+    let parent = git.head().ok().and_then(|h| h.peel_to_commit().ok());
+    let parents: Vec<&git2::Commit> = parent.iter().collect();
+    git.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+        .unwrap();
+}
+
+async fn sync_incremental(
+    store: &Arc<SqliteStore>,
+    repo: &std::path::Path,
+) -> weaver::tools::sync_incremental::SyncIncrementalResult {
+    weaver::tools::sync_incremental::run(
+        store,
+        weaver::tools::sync_incremental::SyncIncrementalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            adr_glob: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// `sync_incremental` over committed edits, an uncommitted edit, an
+/// uncommitted new file and a deletion must leave the ADR and symbol lanes
+/// equal to a clean rebuild.
+#[tokio::test]
+async fn sync_incremental_matches_clean_rebuild() {
+    let (_td, repo) = symbol_repo();
+    fs::create_dir_all(repo.join("docs/adr")).unwrap();
+    fs::write(repo.join("docs/adr/0001-bus.md"), ADR_V1).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn callee() -> u32 { 1 }\n").unwrap();
+    fs::write(repo.join("src/b.rs"), "pub fn caller() -> u32 { callee() }\n").unwrap();
+    fs::write(repo.join("src/gone.rs"), "pub fn doomed() {}\n").unwrap();
+    commit_all(&repo, "initial");
+    let store = store().await;
+    sync_incremental(&store, &repo).await;
+
+    // Committed: rename the callee; delete a file.
+    fs::write(repo.join("src/a.rs"), "pub fn renamed() -> u32 { 1 }\n").unwrap();
+    fs::remove_file(repo.join("src/gone.rs")).unwrap();
+    commit_all(&repo, "rename and delete");
+    // Uncommitted: the caller follows the rename; a new file; an ADR edit.
+    fs::write(repo.join("src/b.rs"), "pub fn caller() -> u32 { renamed() }\n").unwrap();
+    fs::write(repo.join("src/c.rs"), "pub fn fresh() -> u32 { renamed() }\n").unwrap();
+    fs::write(
+        repo.join("docs/adr/0001-bus.md"),
+        ADR_V1.replace("Accepted", "Deprecated"),
+    )
+    .unwrap();
+    let changed = sync_incremental(&store, &repo).await;
+    // a, b, c, and the ADR file, which the symbol lane also reads.
+    assert_eq!((changed.adrs_synced, changed.files_processed), (1, 4));
+
+    let res = oracle(&store, &repo).await;
+    for name in ["adr", "symbol"] {
+        let l = lane(&res, name);
+        assert_eq!(
+            l.status, "clean",
+            "{name}: sync_incremental != clean rebuild:\n only_in_live={:#?}\n only_in_rebuild={:#?}",
+            l.only_in_live, l.only_in_rebuild
+        );
+    }
 }

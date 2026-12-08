@@ -1,10 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::Utc;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::domain::entities::Repository;
 use crate::domain::entities::{
     AnchorIdentity, AnchorSource, ArchResponse, Constraint, ConstraintSummary, Decision,
     DecisionCodeLink, DecisionSummary, EvidenceGrade, LinkSource, LinkType, Locator, TemporalContext,
@@ -12,47 +14,38 @@ use crate::domain::entities::{
 use crate::domain::{anchors, claims};
 use crate::embeddings::{cosine_similarity, pack_f32, provider_from_env, unpack_f32};
 use crate::error::Error;
-use crate::storage::sqlite::TemporalEdge;
+use crate::storage::sqlite::{EpisodeWriter, NewEpisode, TemporalEdge};
 use crate::storage::SqliteStore;
-use crate::tools::json_utils::extract_json_array;
 
-const VALID_FACT_RELATIONS: &[&str] = &[
-    "must_use",
-    "must_not_use",
-    "must_call",
-    "must_not_call",
-    "requires",
-    "prohibits",
-    "replaces",
-    "depends_on",
-    "conflicts_with",
-    "applies_to",
-];
+/// Cosine similarity at or above which an incoming decision restates a current one (recorded as
+/// a `supports` link); at 1.0 only normalized-exact text matches.
+const DEDUP_THRESHOLD: f32 = 0.9;
 
 // ---------------------------------------------------------------------------
 // Input types
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct RecordDecisionEpisodeParams {
-    /// Absolute path to the repository root; used to upsert the repository record.
+pub struct RecordObservationParams {
+    /// Absolute path to the repository root.
     pub repo_path: String,
-    /// Who emitted the episode (e.g., "github:pr/123", "meeting:design-2026-05-03").
-    pub source: String,
-    /// Optional URI for the source (e.g., PR URL, file link).
-    pub source_uri: Option<String>,
-    /// ISO-8601 timestamp when the episode occurred.
-    pub occurred_at: String,
-    /// Raw textual content of the episode.
+    /// What was learned, observed, decided or measured, in plain words, as you would write it for
+    /// the next engineer. It is stored as written and found by its words; nothing is extracted from it.
     pub content: String,
-    /// Optional structured decisions extracted by the caller/agent.
+    /// Who or what it came from (e.g. "review:pr/123", "measurement", "maintainer"). Default "agent".
+    #[serde(default)]
+    pub source: String,
+    /// When it happened (ISO-8601). Default: now.
+    #[serde(default)]
+    pub occurred_at: String,
+    /// Where the observation came from, if that is a place (a URL, a file you read). Provenance
+    /// only: it does not make the observation a copy of anything.
+    #[serde(default)]
+    pub source_uri: Option<String>,
+    /// Optional, for statements that should be linked to code and verified: each is a decision
+    /// with `affected_files` and `constraints`. Not needed to record or to find an observation.
     #[serde(default)]
     pub decisions: Option<Vec<EpisodeDecision>>,
-    /// Cosine-similarity threshold (0.0-1.0) at or above which an incoming
-    /// decision is merged into an existing open decision instead of inserted.
-    /// Defaults to 0.9. At 1.0, only normalized-exact text matches merge.
-    #[serde(default)]
-    pub dedup_threshold: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -73,189 +66,149 @@ pub struct EpisodeDecision {
     pub entities: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct ExtractedFact {
-    subject: String,
-    relation: String,
-    object: String,
-    confidence: f64,
-    #[serde(default)]
-    temporal_hint: Option<String>,
-    #[serde(default)]
-    rationale: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct TemporalRange {
-    valid_from: String,
-    valid_to: Option<String>,
-}
-
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
 pub async fn run(
     store: &Arc<SqliteStore>,
-    params: RecordDecisionEpisodeParams,
+    params: RecordObservationParams,
 ) -> Result<ArchResponse, Error> {
+    let (repo_path, repo) = register(store, &params.repo_path).await?;
+    let _writer = store.lock_repository(repo.id).await?;
+    record_locked(store, &repo_path, &repo, params).await
+}
+
+async fn register(
+    store: &SqliteStore,
+    repo_path: &str,
+) -> Result<(std::path::PathBuf, Repository), Error> {
     // Resolve repository record — canonicalize so all tools agree on the stored path.
-    let repo_path = dunce::canonicalize(&params.repo_path)
+    let canonical = dunce::canonicalize(repo_path)
         .map_err(|_| Error::InvalidInput {
             field: "repo_path",
-            reason: format!("path does not exist: {}", params.repo_path),
+            reason: format!("path does not exist: {}", repo_path),
         })?;
-    let repo_path_str = repo_path.to_str().ok_or_else(|| Error::InvalidInput {
+    let repo_path_str = canonical.to_str().ok_or_else(|| Error::InvalidInput {
         field: "repo_path",
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
     let repo = store.upsert_repository(repo_path_str, None).await?;
+    Ok((canonical, repo))
+}
 
+/// [`run`] for a caller that already holds the repository's writer lock.
+pub(crate) async fn record_locked(
+    store: &Arc<SqliteStore>,
+    repo_path: &std::path::Path,
+    repo: &Repository,
+    params: RecordObservationParams,
+) -> Result<ArchResponse, Error> {
     let now = Utc::now().to_rfc3339();
     let embedding_provider = provider_from_env();
 
-    // Insert episode row
-    let episode_id = Uuid::new_v4();
-    store
-        .insert_episode(
-            &episode_id,
-            repo.id,
-            &params.source,
-            params.source_uri.as_deref(),
-            &params.content,
-            &params.occurred_at,
-            &now,
-        )
-        .await?;
-
-    if let Some(ref provider) = embedding_provider {
-        if let Ok(vec) = provider.embed_chunked(&params.content, 512).await {
-            if !vec.is_empty() {
-                let blob = pack_f32(&vec);
-                let _ = store.update_episode_embedding(episode_id, &blob).await;
-            }
-        }
+    if let Some(earlier) = already_recorded(store, repo.id, &params).await? {
+        return unchanged(store, repo.id, earlier).await;
     }
 
-    let mut warnings = Vec::new();
-    let extracted_facts = match extract_episode_facts(&params.content).await {
-        Ok(facts) => facts,
-        Err(FactExtractionSkip::NotConfigured) => {
-            warnings.push("no LLM provider configured; facts not extracted".to_string());
-            Vec::new()
-        }
-        Err(FactExtractionSkip::Failed(message)) => {
-            warnings.push(format!("fact extraction failed: {}", message));
-            Vec::new()
-        }
-    };
-    let mut facts_extracted = 0;
-    for fact in extracted_facts {
-        if !VALID_FACT_RELATIONS.contains(&fact.relation.as_str()) {
-            warnings.push(format!(
-                "ignored extracted fact with unsupported relation '{}'",
-                fact.relation
-            ));
-            continue;
-        }
+    let episode_id = Uuid::new_v4();
+    let mut warnings: Vec<String> = Vec::new();
+    let occurred_at = if params.occurred_at.trim().is_empty() { now.clone() } else { params.occurred_at.clone() };
+    let source = if params.source.trim().is_empty() { "agent".to_string() } else { params.source.clone() };
 
-        let temporal = parse_temporal_hint(fact.temporal_hint.as_deref(), &params.occurred_at);
-        let edge = TemporalEdge {
-            id: Uuid::new_v4(),
-            edge_type: fact.relation,
-            source_id: fact.subject,
-            source_type: "fact_subject".to_string(),
-            target_id: fact.object,
-            target_type: "fact_object".to_string(),
-            valid_from: temporal.valid_from,
-            valid_to: temporal.valid_to,
-            ingested_at: now.clone(),
-            confidence: fact.confidence.clamp(0.0, 1.0),
-            evidence_refs: vec![episode_id],
+    // The embedding provider and the working tree are consulted first; the episode is then
+    // written in one transaction. It cannot be re-derived, so a failure or a
+    // cancelled request must leave nothing half recorded.
+    let mut incoming = Vec::new();
+    let mut spans: HashMap<String, Option<(String, String)>> = HashMap::new();
+    for d in params.decisions.into_iter().flatten() {
+        let embedding = match embedding_provider {
+            Some(ref provider) => provider
+                .embed_chunked(&d.text, 512)
+                .await
+                .ok()
+                .filter(|v| !v.is_empty()),
+            None => None,
         };
-        store.insert_temporal_edge(&edge).await?;
-        facts_extracted += 1;
+        for entity in &d.entities {
+            if !spans.contains_key(entity) {
+                let span = unique_symbol_span(store, repo.id, repo_path, entity).await?;
+                spans.insert(entity.clone(), span);
+            }
+        }
+        incoming.push((d, embedding));
     }
 
     let mut decisions_out: Vec<DecisionSummary> = Vec::new();
     let mut constraints_out: Vec<ConstraintSummary> = Vec::new();
     let mut decisions_merged = 0usize;
 
-    if let Some(decisions) = params.decisions {
-        let dedup_threshold = params.dedup_threshold.unwrap_or(0.9).clamp(0.0, 1.0);
+    let known = if incoming.is_empty() {
+        Vec::new()
+    } else {
+        store.fetch_decisions_with_embeddings(repo.id, None).await?
+    };
+    let mut episode = store
+        .begin_episode(NewEpisode {
+            id: episode_id,
+            repo_id: repo.id,
+            source: &source,
+            source_uri: params.source_uri.as_deref(),
+            content: &params.content,
+            occurred_at: &occurred_at,
+            ingested_at: &now,
+        })
+        .await?;
 
-        // Known open decisions for cross-episode entity resolution: normalized
-        // text always, embeddings when stored.
-        let mut known: Vec<KnownDecision> = store
-            .fetch_decisions_with_embeddings(repo.id, None)
-            .await?
+    {
+        let dedup_threshold = DEDUP_THRESHOLD;
+
+        // Current decisions an incoming one may restate: normalized text always,
+        // embeddings when stored.
+        let mut others: Vec<KnownDecision> = known
             .into_iter()
+            // Superseded and rejected decisions are history.
+            .filter(|(summary, _)| summary.is_current_guidance())
             .map(|(summary, blob)| KnownDecision {
                 normalized: normalize_decision_text(&summary.text),
                 embedding: blob.map(|b| unpack_f32(&b)).filter(|v| !v.is_empty()),
                 summary,
             })
             .collect();
+        // Of equal matches the first wins: a document's decision before an
+        // episode's, then the earliest.
+        others.sort_by(|a, b| {
+            (a.summary.episode_id.is_some(), &a.summary.valid_from)
+                .cmp(&(b.summary.episode_id.is_some(), &b.summary.valid_from))
+        });
+        // What this episode itself has written so far.
+        let mut own: Vec<KnownDecision> = Vec::new();
 
-        for d in decisions {
+        for (d, text_embedding) in incoming {
             let title = d
                 .title
                 .clone()
                 .unwrap_or_else(|| "Episode decision".to_string());
             let source_uri = format!("episode:{}", episode_id);
-
-            // Embed once up front; reused for dedup and for the stored embedding.
-            let text_embedding = match embedding_provider {
-                Some(ref provider) => provider
-                    .embed_chunked(&d.text, 512)
-                    .await
-                    .ok()
-                    .filter(|v| !v.is_empty()),
-                None => None,
-            };
-
             let normalized = normalize_decision_text(&d.text);
-            let duplicate = find_duplicate_decision(
-                &known,
+
+            // An episode owns every decision it states, so that retracting it,
+            // or another source changing, affects exactly what it said. Only
+            // its own repetitions are folded together.
+            let repeated = find_duplicate_decision(
+                &own,
                 &normalized,
                 text_embedding.as_deref(),
                 dedup_threshold,
-            );
-
-            // Entity resolution: an incoming decision matching an existing open
-            // decision (normalized-exact text, or cosine similarity >=
-            // dedup_threshold) is merged into it instead of inserted. The
-            // episode is linked through a `supports` Episode -> Decision edge
-            // carrying the match similarity, so the merge stays auditable and
-            // distinguishable from accepted architectural truth.
-            let (decision_id, merged_summary) = match duplicate {
-                Some((idx, similarity)) => {
-                    let existing = known[idx].summary.clone();
-                    let existing_id = Uuid::parse_str(&existing.id).map_err(|e| {
+            )
+            .map(|(idx, _)| own[idx].summary.clone());
+            let (decision_id, merged_summary) = match repeated {
+                Some(existing) => {
+                    decisions_merged += 1;
+                    let id = Uuid::parse_str(&existing.id).map_err(|e| {
                         Error::Other(anyhow::anyhow!("invalid decision id in store: {e}"))
                     })?;
-
-                    let supports_edge = TemporalEdge {
-                        id: Uuid::new_v4(),
-                        edge_type: "supports".to_string(),
-                        source_id: episode_id.to_string(),
-                        source_type: "episode".to_string(),
-                        target_id: existing.id.clone(),
-                        target_type: "decision".to_string(),
-                        valid_from: now.clone(),
-                        valid_to: None,
-                        ingested_at: now.clone(),
-                        confidence: similarity as f64,
-                        evidence_refs: vec![episode_id],
-                    };
-                    store.insert_temporal_edge_if_absent(&supports_edge).await?;
-
-                    warnings.push(format!(
-                        "episode decision '{}' merged into existing decision {} (similarity {:.2})",
-                        title, existing.id, similarity
-                    ));
-                    decisions_merged += 1;
-                    (existing_id, Some(existing))
+                    (id, Some(existing))
                 }
                 None => {
                     let decision = Decision {
@@ -268,35 +221,56 @@ pub async fn run(
                         valid_from: now.clone(),
                         valid_to: None,
                         ingested_at: now.clone(),
-                        source_time: Some(params.occurred_at.clone()),
+                        source_time: Some(occurred_at.clone()),
                         confidence: 1.0,
                         evidence_refs: vec![],
                     };
+                    let blob = text_embedding.as_deref().map(pack_f32);
+                    episode.insert_decision(&decision, blob.as_deref()).await?;
 
-                    let decision_id = decision.id;
-                    store.insert_decision(&decision).await?;
-
-                    if let Some(ref vec) = text_embedding {
-                        let blob = pack_f32(vec);
-                        let _ = store.update_decision_embedding(decision_id, &blob).await;
+                    // A restatement of a current decision is linked to it:
+                    // corroboration, not a merge.
+                    if let Some((idx, similarity)) = find_duplicate_decision(
+                        &others,
+                        &normalized,
+                        text_embedding.as_deref(),
+                        dedup_threshold,
+                    ) {
+                        let target = &others[idx].summary;
+                        let supports_edge = TemporalEdge {
+                            id: Uuid::new_v4(),
+                            edge_type: "supports".to_string(),
+                            source_id: episode_id.to_string(),
+                            source_type: "episode".to_string(),
+                            target_id: target.id.clone(),
+                            target_type: "decision".to_string(),
+                            valid_from: now.clone(),
+                            valid_to: None,
+                            ingested_at: now.clone(),
+                            confidence: similarity as f64,
+                            evidence_refs: vec![episode_id],
+                        };
+                        episode.insert_temporal_edge_if_absent(&supports_edge).await?;
+                        warnings.push(format!(
+                            "episode decision '{}' restates {} ({}, similarity {:.2}); recorded as this episode's own decision supporting it",
+                            title, target.adr_id, target.id, similarity
+                        ));
                     }
-
-                    (decision_id, None)
+                    (decision.id, None)
                 }
             };
 
             // Claim + episode-content anchor for this decision (grade `partial`:
-            // agent/LLM supplied, no source offsets). Merged decisions reuse the
-            // surviving decision's existing claim.
+            // agent/LLM supplied, no source offsets). A repetition reuses it.
             let decision_claim_id = episode_decision_claim_id(
-                store,
+                &mut episode,
                 repo.id,
                 decision_id,
                 &d.text,
                 episode_id,
                 &params.content,
                 &now,
-                &params.occurred_at,
+                &occurred_at,
             )
             .await?;
 
@@ -308,6 +282,7 @@ pub async fn run(
                     episode_id: Some(episode_id.to_string()),
                     title: title.clone(),
                     status: "episode".to_string(),
+                    superseded_by: Vec::new(),
                     text: d.text.clone(),
                     valid_from: now.clone(),
                     valid_to: None,
@@ -315,25 +290,9 @@ pub async fn run(
                 },
             };
 
-            // On merge, guard against re-attaching constraints and file links
-            // the existing decision already carries.
-            let existing_constraint_texts: std::collections::HashSet<String> =
-                if merged_summary.is_some() {
-                    store
-                        .find_constraints_for_decisions(&[decision_id.to_string()])
-                        .await?
-                        .into_iter()
-                        .map(|c| normalize_decision_text(&c.text))
-                        .collect()
-                } else {
-                    Default::default()
-                };
-            let already_linked: std::collections::HashSet<String> = if merged_summary.is_some() {
-                store
-                    .file_paths_linked_to_decision(&decision_id.to_string())
-                    .await?
-                    .into_iter()
-                    .collect()
+            // A repetition adds only what the decision does not carry yet.
+            let (existing_constraint_texts, already_linked) = if merged_summary.is_some() {
+                held_by(&mut episode, decision_id).await?
             } else {
                 Default::default()
             };
@@ -351,13 +310,13 @@ pub async fn run(
                     valid_from: now.clone(),
                     valid_to: None,
                     ingested_at: now.clone(),
-                    source_time: Some(params.occurred_at.clone()),
+                    source_time: Some(occurred_at.clone()),
                     confidence: 1.0,
                     evidence_refs: vec![],
                 };
 
                 let constraint_id = constraint.id;
-                store.insert_constraint(&constraint).await?;
+                episode.insert_constraint(&constraint).await?;
 
                 // Claim + episode-content anchor for the constraint.
                 let c_identity = AnchorIdentity {
@@ -372,11 +331,11 @@ pub async fn run(
                     EvidenceGrade::Partial,
                     vec![c_identity.clone()],
                     &now,
-                    Some(params.occurred_at.clone()),
+                    Some(occurred_at.clone()),
                     1.0,
                 );
-                store.insert_claim(&c_claim).await?;
-                store
+                episode.insert_claim(&c_claim).await?;
+                episode
                     .insert_evidence_anchor(&anchors::build_anchor(
                         repo.id,
                         c_claim.id,
@@ -389,34 +348,9 @@ pub async fn run(
                         None,
                         None,
                         &now,
-                        Some(params.occurred_at.clone()),
+                        Some(occurred_at.clone()),
                     ))
                     .await?;
-
-                // imposes edge: Decision -> Constraint (mirrors sync_adrs emission)
-                let imposes_edge = TemporalEdge {
-                    id: Uuid::new_v4(),
-                    edge_type: "imposes".to_string(),
-                    source_id: decision_id.to_string(),
-                    source_type: "decision".to_string(),
-                    target_id: constraint_id.to_string(),
-                    target_type: "constraint".to_string(),
-                    valid_from: now.clone(),
-                    valid_to: None,
-                    ingested_at: now.clone(),
-                    confidence: 1.0,
-                    evidence_refs: vec![episode_id],
-                };
-                store.insert_temporal_edge(&imposes_edge).await?;
-
-                if let Some(ref provider) = embedding_provider {
-                    if let Ok(vec) = provider.embed_chunked(&ctext, 512).await {
-                        if !vec.is_empty() {
-                            let blob = pack_f32(&vec);
-                            let _ = store.update_constraint_embedding(constraint_id, &blob).await;
-                        }
-                    }
-                }
 
                 constraints_out.push(ConstraintSummary {
                     id: constraint.id.to_string(),
@@ -435,7 +369,6 @@ pub async fn run(
                     id: Uuid::new_v4(),
                     decision_id,
                     file_path: fp.clone(),
-                    symbol: None,
                     link_type: LinkType::Mentions,
                     link_source: LinkSource::Inferred,
                     confidence: 0.7,
@@ -444,12 +377,12 @@ pub async fn run(
                     ingested_at: now.clone(),
                     evidence_refs: vec![],
                 };
-                store.insert_decision_code_link(&link).await?;
+                episode.insert_decision_code_link(&link).await?;
             }
 
             // Resolve and link entities mentioned in this decision
             for entity_name in &d.entities {
-                let entity = store
+                let entity = episode
                     .upsert_entity_node(repo.id, entity_name, None, 0.7, &now)
                     .await?;
                 let edge = TemporalEdge {
@@ -465,52 +398,38 @@ pub async fn run(
                     confidence: 0.9,
                     evidence_refs: vec![episode_id],
                 };
-                store.insert_temporal_edge_if_absent(&edge).await?;
+                episode.insert_temporal_edge_if_absent(&edge).await?;
 
                 // Where the entity resolves to a live symbol, anchor the
                 // decision claim to that symbol's span so freshness tracks the
                 // code, not just the immutable episode text
                 // (docs/DESIGN-claims-and-freshness.md).
-                if let Ok(Some((path, start, end))) =
-                    store.resolve_symbol_span(repo.id, entity_name).await
-                {
-                    let span_text = std::fs::read_to_string(repo_path.join(&path))
-                        .ok()
-                        .map(|src| {
-                            src.lines()
-                                .skip(start.saturating_sub(1) as usize)
-                                .take((end.saturating_sub(start) + 1) as usize)
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    if !span_text.trim().is_empty() {
-                        let sym_identity = AnchorIdentity {
-                            source_kind: AnchorSource::Symbol,
-                            source_uri: path.clone(),
-                            subpath: entity_name.clone(),
-                        };
-                        store
-                            .insert_evidence_anchor(&anchors::build_anchor(
-                                repo.id,
-                                decision_claim_id,
-                                sym_identity,
-                                Locator::SymbolQn {
-                                    qn: entity_name.clone(),
-                                },
-                                span_text,
-                                None,
-                                None,
-                                &now,
-                                Some(params.occurred_at.clone()),
-                            ))
-                            .await?;
-                    }
+                if let Some((path, span_text)) = spans.get(entity_name).cloned().flatten() {
+                    let sym_identity = AnchorIdentity {
+                        source_kind: AnchorSource::Symbol,
+                        source_uri: path,
+                        subpath: entity_name.clone(),
+                    };
+                    episode
+                        .insert_evidence_anchor(&anchors::build_anchor(
+                            repo.id,
+                            decision_claim_id,
+                            sym_identity,
+                            Locator::SymbolQn {
+                                qn: entity_name.clone(),
+                            },
+                            span_text,
+                            None,
+                            None,
+                            &now,
+                            Some(occurred_at.clone()),
+                        ))
+                        .await?;
                 }
             }
 
             if merged_summary.is_none() {
-                known.push(KnownDecision {
+                own.push(KnownDecision {
                     normalized,
                     embedding: text_embedding.clone(),
                     summary: summary.clone(),
@@ -520,10 +439,12 @@ pub async fn run(
         }
     }
 
+    episode.commit().await?;
+
     let mut resp = ArchResponse::empty();
     resp.answer = Some(if decisions_merged > 0 {
         format!(
-            "Stored episode {} ({} decision(s) merged into existing decisions)",
+            "Stored episode {} ({} repeated decision(s) folded together)",
             episode_id, decisions_merged
         )
     } else {
@@ -531,13 +452,11 @@ pub async fn run(
     });
     resp.decisions = decisions_out;
     resp.constraints = constraints_out;
-    resp.facts_extracted = facts_extracted;
     resp.warnings = warnings;
     resp.temporal_context = TemporalContext {
         valid_at: None,
         ingested_at: Some(now),
     };
-    resp.confidence = 1.0;
 
     Ok(resp)
 }
@@ -547,7 +466,7 @@ pub async fn run(
 /// anchored to the whole episode content.
 #[allow(clippy::too_many_arguments)]
 async fn episode_decision_claim_id(
-    store: &Arc<SqliteStore>,
+    episode: &mut EpisodeWriter<'_>,
     repo_id: Uuid,
     decision_id: Uuid,
     decision_text: &str,
@@ -556,12 +475,7 @@ async fn episode_decision_claim_id(
     now: &str,
     occurred_at: &str,
 ) -> Result<Uuid, Error> {
-    if let Some(existing) = store
-        .claims_for_subject("decision", decision_id)
-        .await?
-        .into_iter()
-        .next()
-    {
+    if let Some(existing) = episode.claims_of_decision(decision_id).await?.into_iter().next() {
         return Ok(existing.id);
     }
     let identity = AnchorIdentity {
@@ -579,8 +493,8 @@ async fn episode_decision_claim_id(
         Some(occurred_at.to_string()),
         1.0,
     );
-    store.insert_claim(&claim).await?;
-    store
+    episode.insert_claim(&claim).await?;
+    episode
         .insert_evidence_anchor(&anchors::build_anchor(
             repo_id,
             claim.id,
@@ -597,6 +511,103 @@ async fn episode_decision_claim_id(
         ))
         .await?;
     Ok(claim.id)
+}
+
+/// The normalized constraint texts and linked files a decision already carries.
+async fn held_by(
+    episode: &mut EpisodeWriter<'_>,
+    decision: Uuid,
+) -> Result<(HashSet<String>, HashSet<String>), Error> {
+    let (constraints, files) = episode.held_by_decision(decision).await?;
+    Ok((
+        constraints.iter().map(|c| normalize_decision_text(c)).collect(),
+        files.into_iter().collect(),
+    ))
+}
+
+/// The earlier episode that already records this observation: same source,
+/// content and (when given) time, still holding every statement now supplied.
+async fn already_recorded(
+    store: &SqliteStore,
+    repo_id: Uuid,
+    params: &RecordObservationParams,
+) -> Result<Option<Uuid>, Error> {
+    let identical = store
+        .identical_episodes(
+            repo_id,
+            if params.source.trim().is_empty() { "agent" } else { &params.source },
+            params.source_uri.as_deref(),
+            // A time the caller did not give cannot distinguish two records of the same words.
+            (!params.occurred_at.trim().is_empty()).then_some(params.occurred_at.as_str()),
+            &params.content,
+        )
+        .await?;
+    let incoming = params.decisions.as_deref().unwrap_or_default();
+    if incoming.is_empty() {
+        return Ok(identical.first().copied());
+    }
+    for episode in identical {
+        let held = store.statements_of_episode(episode).await?;
+        let covers = |d: &EpisodeDecision| {
+            held.iter().any(|h| {
+                normalize_decision_text(&h.text) == normalize_decision_text(&d.text)
+                    && d.constraints.iter().all(|c| {
+                        h.constraints
+                            .iter()
+                            .any(|x| normalize_decision_text(x) == normalize_decision_text(c))
+                    })
+                    && d.affected_files.iter().all(|f| h.files.contains(f))
+                    && d.entities.iter().all(|e| h.entities.contains(e))
+            })
+        };
+        if incoming.iter().all(covers) {
+            return Ok(Some(episode));
+        }
+    }
+    Ok(None)
+}
+
+/// The answer for an observation already recorded: that episode's decisions.
+async fn unchanged(store: &SqliteStore, repo_id: Uuid, episode: Uuid) -> Result<ArchResponse, Error> {
+    let mut response = ArchResponse::empty();
+    response.answer = Some(format!("Episode {episode} already records this; nothing written"));
+    let id = episode.to_string();
+    response.decisions = store
+        .fetch_decisions_with_embeddings(repo_id, None)
+        .await?
+        .into_iter()
+        .map(|(summary, _)| summary)
+        .filter(|d| d.episode_id.as_deref() == Some(id.as_str()))
+        .collect();
+    Ok(response)
+}
+
+/// The file and source text of the one live symbol called `name`, if there is
+/// exactly one. Anchoring a claim to it lets freshness track the code, not just
+/// the immutable episode text (docs/DESIGN-claims-and-freshness.md).
+async fn unique_symbol_span(
+    store: &SqliteStore,
+    repo_id: Uuid,
+    repo_path: &std::path::Path,
+    name: &str,
+) -> Result<Option<(String, String)>, Error> {
+    let named = store.symbols_named(repo_id, name, None).await?;
+    let [only] = named.as_slice() else {
+        return Ok(None);
+    };
+    let Some((start, end)) = only.line_span() else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(repo_path.join(&only.file))
+        .map(|src| {
+            src.lines()
+                .skip(start.saturating_sub(1) as usize)
+                .take((end.saturating_sub(start) + 1) as usize)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Ok((!text.trim().is_empty()).then(|| (only.file.clone(), text)))
 }
 
 // ---------------------------------------------------------------------------
@@ -634,58 +645,11 @@ pub(crate) fn find_duplicate_decision(
     for (idx, k) in known.iter().enumerate() {
         let Some(e) = &k.embedding else { continue };
         let sim = cosine_similarity(embedding, e);
-        if sim >= threshold && best.map_or(true, |(_, b)| sim > b) {
+        if sim >= threshold && best.is_none_or(|(_, b)| sim > b) {
             best = Some((idx, sim));
         }
     }
     best
-}
-
-#[derive(Debug)]
-enum FactExtractionSkip {
-    NotConfigured,
-    Failed(String),
-}
-
-async fn extract_episode_facts(content: &str) -> Result<Vec<ExtractedFact>, FactExtractionSkip> {
-    let provider = match crate::llm::provider_from_env() {
-        Some(p) => p,
-        None => return Err(FactExtractionSkip::NotConfigured),
-    };
-    let prompt = fact_extraction_prompt(content);
-    let response = provider
-        .generate(&prompt)
-        .await
-        .map_err(|e| FactExtractionSkip::Failed(e.to_string()))?;
-    serde_json::from_str(&extract_json_array(&response))
-        .map_err(|e| FactExtractionSkip::Failed(format!("invalid fact JSON: {}", e)))
-}
-
-fn fact_extraction_prompt(content: &str) -> String {
-    format!(
-        "Extract architectural decisions and constraints from the text below. \
-Return a JSON array where each element has: \
-{{\"subject\": string, \"relation\": one of [must_use,must_not_use,must_call,must_not_call,requires,prohibits,replaces,depends_on,conflicts_with,applies_to], \
-\"object\": string, \"confidence\": number 0.0-1.0, \"temporal_hint\": string or null, \"rationale\": string or null}}. \
-Omit observations and questions. Return [] if nothing qualifies.\n{}",
-        content
-    )
-}
-
-// Use shared tolerant extractor in `json_utils.rs`.
-
-fn parse_temporal_hint(hint: Option<&str>, occurred_at: &str) -> TemporalRange {
-    let valid_to = match hint.map(|h| h.trim().to_ascii_lowercase()) {
-        Some(h) if h == "this sprint" => DateTime::parse_from_rfc3339(occurred_at)
-            .ok()
-            .map(|dt| (dt.with_timezone(&Utc) + Duration::days(14)).to_rfc3339()),
-        _ => None,
-    };
-
-    TemporalRange {
-        valid_from: occurred_at.to_string(),
-        valid_to,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -695,7 +659,6 @@ fn parse_temporal_hint(hint: Option<&str>, occurred_at: &str) -> TemporalRange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::entities::TemporalMode;
 
     async fn test_store() -> Arc<SqliteStore> {
         let store = SqliteStore::connect("sqlite::memory:")
@@ -706,10 +669,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn duplicate_episode_decision_merges_into_existing() {
+    async fn a_restating_episode_owns_its_decision_and_supports_the_earlier() {
         let _guard = crate::env_guard();
-        std::env::remove_var("WEAVER_LLM_PROVIDER");
-        std::env::remove_var("WEAVER_LLM_RESPONSE");
         std::env::remove_var("WEAVER_EMBEDDING_PROVIDER");
         let store = test_store().await;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -717,7 +678,7 @@ mod tests {
 
         let first = run(
             &store,
-            RecordDecisionEpisodeParams {
+            RecordObservationParams {
                 repo_path: repo_path.clone(),
                 source: "meeting:day-1".to_string(),
                 source_uri: None,
@@ -730,18 +691,16 @@ mod tests {
                     affected_files: vec!["src/events.rs".to_string()],
                     entities: vec![],
                 }]),
-                dedup_threshold: None,
             },
         )
         .await
         .expect("first episode");
         let original_id = first.decisions[0].id.clone();
 
-        // Same decision, trivially reformatted, plus one duplicate and one
-        // new constraint, one duplicate and one new file link.
+        // The same decision, trivially reformatted, from another source.
         let second = run(
             &store,
-            RecordDecisionEpisodeParams {
+            RecordObservationParams {
                 repo_path: repo_path.clone(),
                 source: "github:pr/9".to_string(),
                 source_uri: None,
@@ -760,45 +719,30 @@ mod tests {
                     ],
                     entities: vec![],
                 }]),
-                dedup_threshold: None,
             },
         )
         .await
         .expect("second episode");
 
-        // Merged into the existing decision, not inserted
         assert_eq!(second.decisions.len(), 1);
-        assert_eq!(second.decisions[0].id, original_id);
+        let restated_id = second.decisions[0].id.clone();
+        assert_ne!(restated_id, original_id);
         assert!(
-            second.answer.as_deref().unwrap().contains("merged"),
-            "answer: {:?}",
-            second.answer
-        );
-        assert!(
-            second.warnings.iter().any(|w| w.contains("merged into existing decision")),
+            second.warnings.iter().any(|w| w.contains(&original_id)),
             "warnings: {:?}",
             second.warnings
         );
 
-        let repo = store.upsert_repository(&repo_path, None).await.expect("repo");
-        let all = store.list_all_decisions(repo.id, None).await.expect("all");
-        assert_eq!(all.len(), 1, "no duplicate decision row");
-
-        // Constraint dedup: original + the genuinely new one
-        let constraints = store
-            .find_constraints_for_decisions(&[original_id.clone()])
-            .await
-            .expect("constraints");
-        assert_eq!(constraints.len(), 2, "constraints: {:?}", constraints);
-
-        // File-link dedup: original + the new one
-        let files = store
-            .file_paths_linked_to_decision(&original_id)
-            .await
-            .expect("files");
-        assert_eq!(files.len(), 2, "files: {:?}", files);
-
-        // supports edge Episode -> Decision recorded with the merge evidence
+        // Each decision carries what its own episode stated.
+        for (id, expected) in [(&original_id, 1), (&restated_id, 2)] {
+            let constraints = store
+                .find_constraints_for_decisions(std::slice::from_ref(id), None)
+                .await
+                .expect("constraints");
+            assert_eq!(constraints.len(), expected, "constraints: {:?}", constraints);
+            let files = store.file_paths_linked_to_decision(id).await.expect("files");
+            assert_eq!(files.len(), expected, "files: {:?}", files);
+        }
         assert_eq!(
             store.count_open_temporal_edges_of_type("supports").await.unwrap(),
             1
@@ -808,7 +752,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn intra_episode_duplicate_decisions_merge() {
         let _guard = crate::env_guard();
-        std::env::remove_var("WEAVER_LLM_PROVIDER");
         std::env::remove_var("WEAVER_EMBEDDING_PROVIDER");
         let store = test_store().await;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -816,7 +759,7 @@ mod tests {
 
         let result = run(
             &store,
-            RecordDecisionEpisodeParams {
+            RecordObservationParams {
                 repo_path: repo_path.clone(),
                 source: "meeting:dup".to_string(),
                 source_uri: None,
@@ -838,7 +781,6 @@ mod tests {
                         entities: vec![],
                     },
                 ]),
-                dedup_threshold: None,
             },
         )
         .await
@@ -855,15 +797,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn record_decision_episode_does_not_create_adr_document() {
         let _guard = crate::env_guard();
-        std::env::remove_var("WEAVER_LLM_PROVIDER");
-        std::env::remove_var("WEAVER_LLM_RESPONSE");
         let store = test_store().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let repo_path = dir.path().to_str().unwrap().to_string();
 
         let result = run(
             &store,
-            RecordDecisionEpisodeParams {
+            RecordObservationParams {
                 repo_path: repo_path.clone(),
                 source: "github:pr/4".to_string(),
                 source_uri: Some("https://example.invalid/pr/4".to_string()),
@@ -878,7 +818,6 @@ mod tests {
                     affected_files: vec!["src/storage/sqlite.rs".to_string()],
                     entities: vec![],
                 }]),
-                dedup_threshold: None,
             },
         )
         .await
@@ -908,91 +847,72 @@ mod tests {
         );
 
         let linked = store
-            .find_decisions_for_file(repo.id, "src/storage/sqlite.rs", None, TemporalMode::Event)
+            .find_decisions_for_file(repo.id, "src/storage/sqlite.rs", None, None)
             .await
             .expect("linked decisions");
         assert_eq!(linked.len(), 1);
         assert_eq!(linked[0].episode_id, decision.episode_id);
 
-        // Decision → Constraint imposes edge, evidenced by the episode
-        let episode_id =
-            Uuid::parse_str(decision.episode_id.as_ref().unwrap()).expect("episode uuid");
-        let edges = store
-            .temporal_edges_for_evidence(episode_id)
-            .await
-            .expect("edges");
-        let imposes: Vec<_> = edges.iter().filter(|e| e.edge_type == "imposes").collect();
-        assert_eq!(imposes.len(), 1, "one imposes edge per constraint");
-        assert_eq!(imposes[0].source_id, decision.id);
-        assert_eq!(imposes[0].source_type, "decision");
-        assert_eq!(imposes[0].target_type, "constraint");
-        assert_eq!(imposes[0].target_id, result.constraints[0].id);
+        // The constraint the episode stated belongs to the decision it stated.
+        assert_eq!(result.constraints.len(), 1);
+        assert_eq!(result.constraints[0].decision_id, decision.id);
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn record_decision_episode_extracts_facts_with_mock_llm() {
+    async fn plain_text_records_with_nothing_configured_and_nothing_extracted() {
         let _guard = crate::env_guard();
-        std::env::set_var("WEAVER_LLM_PROVIDER", "mock");
-        std::env::set_var(
-            "WEAVER_LLM_RESPONSE",
-            r#"[
-              {
-                "subject": "auth service",
-                "relation": "must_not_call",
-                "object": "payment service directly",
-                "confidence": 0.9,
-                "temporal_hint": "this sprint",
-                "rationale": "avoid bounded context coupling"
-              }
-            ]"#,
-        );
-
+        std::env::remove_var("WEAVER_EMBEDDING_PROVIDER");
         let store = test_store().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let repo_path = dir.path().to_str().unwrap().to_string();
+        let params = || RecordObservationParams {
+            repo_path: repo_path.clone(),
+            content: "Auth must not call payments directly; found while tracing refunds.".to_string(),
+            source: String::new(),
+            occurred_at: String::new(),
+            source_uri: None,
+            decisions: None,
+        };
 
-        let result = run(
-            &store,
-            RecordDecisionEpisodeParams {
-                repo_path,
-                source: "meeting:auth".to_string(),
-                source_uri: None,
-                occurred_at: "2026-05-05T09:00:00Z".to_string(),
-                content: "Auth must not call payments directly this sprint.".to_string(),
-                decisions: None,
-                dedup_threshold: None,
-            },
-        )
-        .await
-        .expect("record episode");
+        let first = run(&store, params()).await.expect("record");
+        assert!(first.warnings.is_empty(), "nothing to configure, nothing skipped: {:?}", first.warnings);
+        assert!(first.decisions.is_empty() && first.constraints.is_empty(), "nothing is extracted");
+        let id = first.answer.as_deref().unwrap().trim_start_matches("Stored episode ").to_string();
 
-        assert_eq!(result.facts_extracted, 1);
-        assert!(result.warnings.is_empty(), "warnings={:?}", result.warnings);
-        let episode_id = Uuid::parse_str(
-            result
-                .answer
-                .as_deref()
-                .expect("answer")
-                .trim_start_matches("Stored episode "),
-        )
-        .expect("episode id");
-        let edges = store
-            .temporal_edges_for_evidence(episode_id)
+        // Source and time default; the same words again are not a second record.
+        let stored: (String, String) = sqlx::query_as("SELECT source, occurred_at FROM episodes WHERE id = ?")
+            .bind(&id)
+            .fetch_one(store.pool())
             .await
-            .expect("edges");
-        assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].edge_type, "must_not_call");
-        assert_eq!(edges[0].source_id, "auth service");
-        assert_eq!(edges[0].target_id, "payment service directly");
-        assert_eq!(edges[0].confidence, 0.9);
-        assert_eq!(edges[0].valid_from, "2026-05-05T09:00:00Z");
-        assert_eq!(
-            edges[0].valid_to.as_deref(),
-            Some("2026-05-19T09:00:00+00:00")
-        );
-        assert_eq!(edges[0].evidence_refs, vec![episode_id]);
+            .unwrap();
+        assert_eq!(stored.0, "agent");
+        assert!(chrono::DateTime::parse_from_rfc3339(&stored.1).is_ok(), "{}", stored.1);
+        let second = run(&store, params()).await.expect("record again");
+        assert!(second.answer.unwrap().contains(&id), "recognised as already recorded");
+    }
 
-        std::env::remove_var("WEAVER_LLM_PROVIDER");
-        std::env::remove_var("WEAVER_LLM_RESPONSE");
+    #[test]
+    fn a_near_duplicate_matches_only_at_or_above_the_threshold() {
+        let known = [KnownDecision {
+            normalized: "use sqlite".into(),
+            embedding: Some(vec![1.0, 0.0]),
+            summary: DecisionSummary {
+                id: Uuid::new_v4().to_string(),
+                adr_id: "ADR-0001".into(),
+                episode_id: None,
+                title: "t".into(),
+                status: "accepted".into(),
+                superseded_by: Vec::new(),
+                text: "Use SQLite".into(),
+                valid_from: "2026-01-01T00:00:00Z".into(),
+                valid_to: None,
+                confidence: 1.0,
+            },
+        }];
+        let near = [0.8_f32, 0.6]; // cosine 0.8
+        let find = |threshold| find_duplicate_decision(&known, "store in sqlite", Some(&near), threshold);
+        assert!(find(0.79).is_some());
+        assert!(find(0.81).is_none());
+        assert!(find_duplicate_decision(&known, "use sqlite", None, 1.0).is_some());
     }
 }

@@ -4,6 +4,8 @@
     McpHttpClient,
     extractToolPayload,
     isRecord,
+    jobMessage,
+    jobView,
     type ToolDescriptor,
   } from "../lib/mcp";
 
@@ -38,7 +40,7 @@
 
   const KIND_COLORS: Record<string, string> = {
     decision: "#f5a623", // amber
-    lead: "#d4a0f7", // soft purple — observed patterns without a formal ADR
+    episode_decision: "#d4a0f7", // soft purple — recorded in an episode, no ADR
     file: "#6ee7ff", // cyan
     symbol: "#89f0a7", // green
     commit: "#8fa8c8", // muted blue
@@ -51,7 +53,7 @@
     imports: "#b7fff5",
     contains: "rgba(255,255,255,0.12)",
     imposes: "#f4845f",
-    mentions: "#d4a0f7", // soft purple — lead/decision → file links
+    mentions: "#d4a0f7", // soft purple — decision → file links
     links_to: "#f5a623",
     references: "#89f0a7",
     references_commit: "#8fa8c8",
@@ -312,7 +314,7 @@
     | "recent"
     | "entry_points"
     | "tests"
-    | "generated_leads";
+    | "episode_decisions";
 
   type EntitySort = "relevance" | "relationships" | "name" | "kind" | "recent";
 
@@ -340,12 +342,6 @@
   let ingestState: "idle" | "running" | "done" | "error" | "cancelled" = "idle";
   let ingestMsg = "";
   let ingestPollTimer: ReturnType<typeof setInterval> | null = null;
-
-  // Leads synthesis tracking
-  let leadsJobId: string | null = null;
-  let leadsState: "idle" | "running" | "done" | "error" = "idle";
-  let leadsMsg = "";
-  let leadsPollTimer: ReturnType<typeof setInterval> | null = null;
 
   $: toolMatches = tools.filter((t) => {
     const hay = `${t.name} ${t.description ?? ""}`.toLowerCase();
@@ -527,7 +523,7 @@
 
   $: selectedDocsAndClaims = selectedRelationRows.filter((row) => {
     const kind = row.other?.kind;
-    return kind === "decision" || kind === "lead" || kind === "constraint" || row.relation.includes("mention") || row.relation.includes("reference");
+    return kind === "decision" || kind === "episode_decision" || kind === "constraint" || row.relation.includes("mention") || row.relation.includes("reference");
   });
 
   $: selectedHistoryRows = selectedRelationRows.filter((row) => row.other?.kind === "commit" || row.other?.kind === "pull_request" || row.relation.includes("modif") || row.relation.includes("co_change"));
@@ -581,7 +577,7 @@
   // --------------------------------------------------------------------------
 
   onMount(async () => {
-    const endpoint = sessionStorage.getItem("weaver.endpoint") ?? "/mcp";
+    const endpoint = sessionStorage.getItem("weaver.endpoint") ?? "/admin/mcp";
 
     try {
       status = "Connecting…";
@@ -687,7 +683,6 @@
     client?.disconnect();
     graphApi?._destructor?.();
     stopIngestPoll();
-    stopLeadsPoll();
     stopGraphRefresh();
     stopListening?.();
     window.removeEventListener("resize", resizeGraph);
@@ -744,10 +739,10 @@
   function toolCategory(tool: ToolDescriptor | string): string {
     const name = typeof tool === "string" ? tool : tool.name;
     if (name.includes("graph") || name.includes("architecture") || name.includes("diff")) return "Explore";
-    if (name.includes("query") || name.includes("find") || name.includes("explain")) return "Search";
-    if (name.includes("brief") || name.includes("trace") || name.includes("impact") || name.includes("orphan") || name.includes("stale")) return "Context";
+    if (name.includes("query") || name.includes("find")) return "Search";
+    if (name.includes("brief") || name.includes("trace") || name.includes("impact") || name.includes("coverage") || name.includes("stale")) return "Context";
     if (name.includes("ingest") || name.includes("sync") || name.includes("embed") || name.includes("cancel")) return "Sync";
-    if (name.includes("adr") || name.includes("decision") || name.includes("constraint") || name.includes("retract") || name.includes("lead")) return "Governance";
+    if (name.includes("adr") || name.includes("decision") || name.includes("constraint") || name.includes("retract")) return "Governance";
     return "Admin";
   }
 
@@ -758,7 +753,7 @@
       { key: "recent", label: "Recently changed" },
       { key: "entry_points", label: "Entry points" },
       { key: "tests", label: "Tests" },
-      { key: "generated_leads", label: "Generated leads" },
+      { key: "episode_decisions", label: "From episodes" },
     ];
   }
 
@@ -769,7 +764,7 @@
     if (group === "recent") return node.kind === "commit" || graph.links.some((link) => linkTouchesNode(link, node.id) && (link.edge_type.includes("modif") || link.edge_type.includes("co_change")));
     if (group === "entry_points") return /(^|[/\\])(main|server|routes?|cli|index)\./i.test(text) || /\b(main|server|route|handler|entry)\b/i.test(text);
     if (group === "tests") return /(^|[/\\])tests?[/\\]|_test\.|\.test\.|\.spec\./i.test(text);
-    return node.kind === "lead";
+    return node.kind === "episode_decision";
   }
 
   function compareEntities(a: GNode, b: GNode): number {
@@ -1159,22 +1154,16 @@
     startGraphRefresh();
 
     try {
-      const payload = extractToolPayload(
-        await client.callTool("ingest_symbols", { repo_path: repoPath }),
-      );
-      const text =
-        typeof payload === "string" ? payload : JSON.stringify(payload);
-
-      const m = text.match(/job[_\s-]?id[:\s]+([a-f0-9-]{36})/i);
-      if (m) {
-        ingestJobId = m[1]!;
-        ingestMsg = `job ${ingestJobId.slice(0, 8)}… running`;
+      const raw = await client.callTool("ingest_symbols", { repo_path: repoPath });
+      const job = jobView(raw);
+      if (job) {
+        ingestJobId = job.job_id;
+        ingestMsg = jobMessage(job);
         startIngestPoll();
       } else {
-        ingestMsg = text.slice(0, 120);
-        ingestState = "done";
+        ingestMsg = JSON.stringify(extractToolPayload(raw)).slice(0, 120);
+        ingestState = "error";
         stopGraphRefresh();
-        await loadGraph();
       }
     } catch (err) {
       ingestMsg = toStr(err);
@@ -1198,7 +1187,7 @@
   }
 
   function canRetractNode(node: GNode | null): boolean {
-    return node?.kind === "decision" || node?.kind === "lead" || node?.kind === "constraint";
+    return node?.kind === "decision" || node?.kind === "episode_decision" || node?.kind === "constraint";
   }
 
   function retractionEntityType(node: GNode): string {
@@ -1294,7 +1283,7 @@
   async function cancelIngest() {
     if (!client || !ingestJobId) return;
     try {
-      await client.callTool("cancel_ingest", { job_id: ingestJobId });
+      await client.callTool("cancel_job", { job_id: ingestJobId });
     } catch {
       // poll will detect the cancelled state
     }
@@ -1304,90 +1293,21 @@
     ingestPollTimer = setInterval(async () => {
       if (!client || !ingestJobId) return;
       try {
-        const payload = extractToolPayload(
-          await client.callTool("ingest_symbols_status", {
-            job_id: ingestJobId,
-          }),
+        const job = jobView(
+          await client.callTool("job_status", { job_id: ingestJobId }),
         );
-        const text =
-          typeof payload === "string" ? payload : JSON.stringify(payload);
-        ingestMsg = text.slice(0, 160);
-        if (text.includes("status=done")) {
-          ingestState = "done";
+        if (!job) return;
+        ingestMsg = jobMessage(job);
+        if (job.status !== "running") {
+          ingestState = job.status === "failed" ? "error" : job.status;
           stopIngestPoll();
           stopGraphRefresh();
-          await loadGraph();
-        } else if (text.includes("status=cancelled")) {
-          ingestState = "cancelled";
-          stopIngestPoll();
-          stopGraphRefresh();
+          if (job.status === "done") await loadGraph();
         }
       } catch {
         // ignore transient poll errors
       }
     }, 2000);
-  }
-
-  function stopLeadsPoll() {
-    if (leadsPollTimer !== null) {
-      clearInterval(leadsPollTimer);
-      leadsPollTimer = null;
-    }
-  }
-
-  function startLeadsPoll() {
-    leadsPollTimer = setInterval(async () => {
-      if (!client || !leadsJobId) return;
-      try {
-        const payload = extractToolPayload(
-          await client.callTool("synthesize_adr_leads_status", { job_id: leadsJobId }),
-        );
-        const text = typeof payload === "string" ? payload : JSON.stringify(payload);
-        if (text.includes('"synthesized"') || text.includes('"leads"')) {
-          try {
-            const result = JSON.parse(text);
-            const s = result.summary ?? result;
-            const n = s.synthesized ?? "?";
-            const sk = s.skipped ?? "?";
-            leadsMsg = `${n} lead${n === 1 ? "" : "s"} synthesized, ${sk} skipped`;
-          } catch {
-            leadsMsg = text.slice(0, 160);
-          }
-          leadsState = "done";
-          stopLeadsPoll();
-        } else {
-          leadsMsg = text.slice(0, 160);
-        }
-      } catch {
-        // transient — keep polling
-      }
-    }, 3000);
-  }
-
-  async function startSynthesizeLeads() {
-    if (!client) return;
-    stopLeadsPoll();
-    leadsState = "running";
-    leadsMsg = "Starting…";
-    leadsJobId = null;
-    try {
-      const payload = extractToolPayload(
-        await client.callTool("synthesize_adr_leads", { repo_path: repoPath }),
-      );
-      const text = typeof payload === "string" ? payload : JSON.stringify(payload);
-      const m = text.match(/job[_\s-]?id[:\s]+([a-f0-9-]{36})/i);
-      if (m) {
-        leadsJobId = m[1]!;
-        leadsMsg = `job ${leadsJobId.slice(0, 8)}… running`;
-        startLeadsPoll();
-      } else {
-        leadsMsg = text.slice(0, 160);
-        leadsState = "done";
-      }
-    } catch (err) {
-      leadsMsg = toStr(err);
-      leadsState = "error";
-    }
   }
 
   function stopIngestPoll() {
@@ -1674,18 +1594,6 @@
       >
     </div>
   </details>
-  <details class="action-menu">
-    <summary>Generate</summary>
-    <div class="action-menu-list">
-      <button
-        on:click={startSynthesizeLeads}
-        disabled={leadsState === "running"}
-        title="Synthesize ADR leads from undocumented code patterns"
-      >
-        {leadsState === "running" ? "Synthesizing..." : "Synthesize leads"}
-      </button>
-    </div>
-  </details>
 </section>
 
 <div class="workspace-grid">
@@ -1842,37 +1750,6 @@
       </div>
     {/if}
 
-    <!-- Leads synthesis progress indicator -->
-    {#if leadsState !== "idle"}
-      <div
-        class="ingest-status"
-        class:done={leadsState === "done"}
-        class:error={leadsState === "error"}
-      >
-        <div class="ingest-status-head">
-          {#if leadsState === "running"}
-            <span class="spinner" aria-hidden="true"></span>
-          {:else if leadsState === "done"}
-            <span class="ingest-icon ok">✓</span>
-          {:else}
-            <span class="ingest-icon err">✗</span>
-          {/if}
-          <span class="ingest-label">
-            {leadsState === "running" ? "Synthesizing leads" : leadsState === "done" ? "Leads done" : "Error"}
-          </span>
-          {#if leadsState !== "running"}
-            <button
-              class="ingest-dismiss"
-              on:click={() => { leadsState = "idle"; leadsMsg = ""; }}>×</button
-            >
-          {/if}
-        </div>
-        {#if leadsMsg}
-          <p class="ingest-msg">{leadsMsg}</p>
-        {/if}
-      </div>
-    {/if}
-
     <!-- Ingest progress indicator -->
     {#if ingestState !== "idle"}
       <div
@@ -1957,7 +1834,7 @@
               class="node-kind"
               style="color:{KIND_COLORS[selectedNode.kind] ?? 'var(--cyan)'}"
             >
-              {selectedNode.kind === "lead" ? "observed pattern" : selectedNode.kind}
+              {selectedNode.kind === "episode_decision" ? "episode decision" : selectedNode.kind}
             </span>
             <h2>{selectedNode.label}</h2>
             <p>{entityDetail(selectedNode)}</p>
@@ -2146,7 +2023,7 @@
             </button>
           {/each}
           {#if selectedDocsAndClaims.length === 0}
-            <div class="soft-empty">No loaded docs, decisions, leads, or claim-like relationships. Run a docs/governance tool from MCP calls to add evidence.</div>
+            <div class="soft-empty">No loaded docs, decisions, or claim-like relationships. Run a docs/governance tool from MCP calls to add evidence.</div>
           {/if}
         </div>
       {/if}

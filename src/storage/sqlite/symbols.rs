@@ -1,7 +1,6 @@
-//! Files, symbols, symbol edges (call graph), and HTTP routes.
-//!
-//! Split out of the original monolithic `sqlite.rs`; all methods extend
-//! [`SqliteStore`].
+//! The symbol lane: per-file observations (files, symbols, raw references,
+//! bindings, routes) and the derived call graph, imports and communities
+//! (docs/REFACTOR.md D8). All methods extend [`SqliteStore`].
 
 #![allow(unused_imports)]
 
@@ -10,7 +9,10 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-    DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+    DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
+};
+use crate::domain::symbol_graph::{
+    DerivedEdge, DerivedImport, ObsBinding, ObsRef, ObsSymbol, Observations,
 };
 use crate::error::Error;
 
@@ -71,480 +73,435 @@ impl SqliteStore {
     }
 
     // -----------------------------------------------------------------------
-    // Files & Symbols (Phase 2)
+    // Per-file observations (docs/REFACTOR.md D8)
     // -----------------------------------------------------------------------
 
-    pub async fn upsert_file(
+    /// `path -> content_hash` of every current file version of the repo.
+    pub async fn open_file_hashes(
         &self,
         repo_id: Uuid,
-        path: &str,
-        ingested_at: &str,
-        valid_from: &str,
-    ) -> Result<Uuid, Error> {
-        // (repo_id, path) is unique across history, so a file that was retired and
-        // has reappeared is reopened rather than inserted again.
-        let row = sqlx::query("SELECT id, valid_to FROM files WHERE repo_id = ? AND path = ?")
-            .bind(repo_id.to_string())
-            .bind(path)
-            .fetch_optional(&self.pool)
-            .await?;
-
-        if let Some(r) = row {
-            let id_str: String = r.get("id");
-            let id = Uuid::parse_str(&id_str).map_err(|e| Error::Parse(e.to_string()))?;
-            if r.get::<Option<String>, _>("valid_to").is_some() {
-                sqlx::query("UPDATE files SET valid_to = NULL, valid_from = ?, ingested_at = ? WHERE id = ?")
-                    .bind(valid_from)
-                    .bind(ingested_at)
-                    .bind(&id_str)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            return Ok(id);
-        }
-
-        let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO files (id, repo_id, path, ingested_at, valid_from) VALUES (?,?,?,?,?)",
-        )
-        .bind(id.to_string())
-        .bind(repo_id.to_string())
-        .bind(path)
-        .bind(ingested_at)
-        .bind(valid_from)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(id)
-    }
-
-    /// Return the stored `content_hash` for a live file record, or `None` if not yet set.
-    pub async fn get_file_content_hash(
-        &self,
-        repo_id: Uuid,
-        path: &str,
-    ) -> Result<Option<String>, Error> {
-        let row = sqlx::query(
-            "SELECT content_hash FROM files WHERE repo_id = ? AND path = ? AND valid_to IS NULL LIMIT 1",
-        )
-        .bind(repo_id.to_string())
-        .bind(path)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.and_then(|r| r.get::<Option<String>, _>("content_hash")))
-    }
-
-    /// Store (or update) the `content_hash` for a file that has just been processed.
-    pub async fn update_file_content_hash(
-        &self,
-        file_id: Uuid,
-        hash: &str,
-    ) -> Result<(), Error> {
-        sqlx::query("UPDATE files SET content_hash = ? WHERE id = ?")
-            .bind(hash)
-            .bind(file_id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn find_file_id_by_path(&self, repo_id: Uuid, path: &str) -> Result<Option<Uuid>, Error> {
-        let row = sqlx::query("SELECT id FROM files WHERE repo_id = ? AND path = ? AND valid_to IS NULL")
-            .bind(repo_id.to_string())
-            .bind(path)
-            .fetch_optional(&self.pool)
-            .await?;
-        if let Some(r) = row {
-            let id_str: String = r.get("id");
-            Ok(Some(Uuid::parse_str(&id_str).map_err(|e| Error::Parse(e.to_string()))?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub async fn insert_symbol(
-        &self,
-        file_id: Uuid,
-        name: &str,
-        kind: &str,
-        line: i64,
-        end_line: i64,
-        ingested_at: &str,
-        valid_from: &str,
-        signature: Option<&str>,
-        return_type: Option<&str>,
-        visibility: Option<&str>,
-        is_async: bool,
-        complexity: Option<i64>,
-        decorators: Option<&str>,
-    ) -> Result<(), Error> {
-        let current = sqlx::query(
-            r#"SELECT id, line, end_line FROM symbols
-               WHERE file_id = ? AND name = ? AND kind = ? AND valid_to IS NULL
-               LIMIT 1"#,
-        )
-        .bind(file_id.to_string())
-        .bind(name)
-        .bind(kind)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if let Some(row) = current {
-            let id: String = row.get("id");
-            let current_line: Option<i64> = row.get("line");
-            let current_end_line: Option<i64> = row.get("end_line");
-            if current_line != Some(line) || current_end_line != Some(end_line) {
-                sqlx::query(
-                    "UPDATE symbols SET line = ?, end_line = ?, ingested_at = ?,
-                     signature = ?, return_type = ?, visibility = ?,
-                     is_async = ?, complexity = ?, decorators = ?
-                     WHERE id = ?",
-                )
-                .bind(line)
-                .bind(end_line)
-                .bind(ingested_at)
-                .bind(signature)
-                .bind(return_type)
-                .bind(visibility)
-                .bind(is_async as i64)
-                .bind(complexity)
-                .bind(decorators)
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
-            }
-            return Ok(());
-        }
-
-        let id = Uuid::new_v4().to_string();
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO symbols
-               (id, file_id, name, kind, line, end_line, ingested_at, valid_from,
-                signature, return_type, visibility, is_async, complexity, decorators)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
-        )
-        .bind(&id)
-        .bind(file_id.to_string())
-        .bind(name)
-        .bind(kind)
-        .bind(line)
-        .bind(end_line)
-        .bind(ingested_at)
-        .bind(valid_from)
-        .bind(signature)
-        .bind(return_type)
-        .bind(visibility)
-        .bind(is_async as i64)
-        .bind(complexity)
-        .bind(decorators)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Retire every open file of the repo for which `is_gone(path)` holds:
-    /// close its symbols, their outgoing edges, its imports and its routes,
-    /// detach other files' imports that pointed into it, and clear its content
-    /// hash so the file is re-indexed if it later reappears unchanged.
-    pub async fn retire_files_where(
-        &self,
-        repo_id: Uuid,
-        is_gone: &(dyn Fn(&str) -> bool + Sync),
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        let rows = sqlx::query("SELECT id, path FROM files WHERE repo_id = ? AND valid_to IS NULL")
-            .bind(repo_id.to_string())
-            .fetch_all(&self.pool)
-            .await?;
-        for row in rows {
-            let path: String = row.get("path");
-            if !is_gone(&path) {
-                continue;
-            }
-            let file_id: String = row.get("id");
-            sqlx::query(
-                "UPDATE symbol_edges SET valid_to = ?1 WHERE valid_to IS NULL
-                   AND from_id IN (SELECT id FROM symbols WHERE file_id = ?2)",
-            )
-            .bind(valid_to)
-            .bind(&file_id)
-            .execute(&self.pool)
-            .await?;
-            sqlx::query("UPDATE symbols SET valid_to = ? WHERE file_id = ? AND valid_to IS NULL")
-                .bind(valid_to)
-                .bind(&file_id)
-                .execute(&self.pool)
-                .await?;
-            sqlx::query(
-                "UPDATE file_imports SET valid_to = ? WHERE from_file_id = ? AND valid_to IS NULL",
-            )
-            .bind(valid_to)
-            .bind(&file_id)
-            .execute(&self.pool)
-            .await?;
-            sqlx::query(
-                "UPDATE file_imports SET to_file_id = NULL, to_symbol_id = NULL
-                 WHERE to_file_id = ? AND valid_to IS NULL",
-            )
-            .bind(&file_id)
-            .execute(&self.pool)
-            .await?;
-            self.close_stale_routes_for_file(repo_id, &path, valid_to)
-                .await?;
-            // Close the file row too: an open row for an ignored or deleted file
-            // would keep other files' module specifiers resolving to it. A file
-            // that reappears gets a fresh row from `upsert_file`.
-            sqlx::query("UPDATE files SET content_hash = NULL, valid_to = ? WHERE id = ?")
-                .bind(valid_to)
-                .bind(&file_id)
-                .execute(&self.pool)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Number of open symbols per name across the repo. Resolution by unique
-    /// name depends on these counts, so a run that changes one invalidates every
-    /// edge that was resolved (or left unresolved) against it.
-    pub async fn open_symbol_name_counts(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<std::collections::HashMap<String, i64>, Error> {
+    ) -> Result<std::collections::HashMap<String, String>, Error> {
         let rows = sqlx::query(
-            "SELECT s.name AS name, COUNT(*) AS n FROM symbols s
-               JOIN files f ON f.id = s.file_id
-              WHERE f.repo_id = ? AND s.valid_to IS NULL
-              GROUP BY s.name",
+            "SELECT path, content_hash FROM files WHERE repo_id = ? AND valid_to IS NULL",
         )
         .bind(repo_id.to_string())
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| (r.get::<String, _>("name"), r.get::<i64, _>("n")))
+            .map(|r| (r.get("path"), r.get("content_hash")))
             .collect())
     }
 
-    /// Paths of live files owning a symbol with an open non-`contains` edge whose
-    /// `to_name` is one of `names`.
-    pub async fn files_with_open_edges_to_names(
+    /// Record a newly observed content version of a file: close the current
+    /// version (with its symbols, routes) and insert the new one with
+    /// everything parsed from it, in one transaction.
+    pub async fn record_file_version(
         &self,
         repo_id: Uuid,
-        names: &[String],
-    ) -> Result<Vec<String>, Error> {
-        let names_json =
-            serde_json::to_string(names).map_err(|e| Error::Parse(e.to_string()))?;
-        let rows = sqlx::query(
-            "SELECT DISTINCT f.path AS path
-               FROM symbol_edges e
-               JOIN symbols s ON s.id = e.from_id
-               JOIN files f ON f.id = s.file_id
-              WHERE e.repo_id = ?1 AND e.valid_to IS NULL AND e.edge_type != 'contains'
-                AND s.valid_to IS NULL AND f.valid_to IS NULL
-                AND e.to_name IN (SELECT value FROM json_each(?2))",
-        )
-        .bind(repo_id.to_string())
-        .bind(names_json)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|r| r.get::<String, _>("path")).collect())
-    }
-
-    /// Close every open `contains` edge whose container is a symbol of `file_id`.
-    /// Called before a re-ingested file's `contains` edges are re-emitted, so the
-    /// previous set does not linger next to the new one.
-    pub async fn close_contains_edges_for_file(
-        &self,
-        file_id: Uuid,
-        valid_to: &str,
+        obs: &FileObservation,
+        now: &str,
     ) -> Result<(), Error> {
+        let rid = repo_id.to_string();
+        let mut tx = self.begin_write().await?;
+        close_file_versions(&mut tx, &rid, std::slice::from_ref(&obs.path), now).await?;
+
+        let file_id = Uuid::new_v4().to_string();
         sqlx::query(
-            "UPDATE symbol_edges SET valid_to = ?1
-              WHERE edge_type = 'contains' AND valid_to IS NULL
-                AND from_id IN (SELECT id FROM symbols WHERE file_id = ?2)",
+            "INSERT INTO files (id, repo_id, path, content_hash, ingested_at, valid_from)
+             VALUES (?,?,?,?,?,?)",
         )
-        .bind(valid_to)
-        .bind(file_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Close every open edge whose source symbol has been retired. Retiring a
-    /// symbol (removed from a re-ingested file, or its file deleted) must take its
-    /// outgoing edges with it; this sweep also repairs indexes that predate that.
-    pub async fn close_edges_from_retired_symbols(
-        &self,
-        repo_id: Uuid,
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE symbol_edges SET valid_to = ?1
-              WHERE repo_id = ?2 AND valid_to IS NULL
-                AND from_id IN (SELECT id FROM symbols WHERE valid_to IS NOT NULL)",
-        )
-        .bind(valid_to)
-        .bind(repo_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Detach open cross-file edges and imports whose target symbol has been
-    /// retired (renamed, removed, or its file deleted). Edges go back to
-    /// `unresolved` so the name-based re-resolution pass can re-attach them if a
-    /// unique match exists, exactly as a from-scratch ingest would resolve them.
-    /// `contains` edges are intra-file and are closed with their file.
-    pub async fn unresolve_edges_to_retired_symbols(&self, repo_id: Uuid) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE symbol_edges
-                SET to_id = NULL, confidence = 0.3, resolution = 'unresolved'
-              WHERE repo_id = ? AND valid_to IS NULL AND edge_type != 'contains'
-                AND to_id IN (SELECT id FROM symbols WHERE valid_to IS NOT NULL)",
-        )
-        .bind(repo_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "UPDATE file_imports SET to_symbol_id = NULL
-              WHERE repo_id = ? AND valid_to IS NULL
-                AND to_symbol_id IN (SELECT id FROM symbols WHERE valid_to IS NOT NULL)",
-        )
-        .bind(repo_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn close_stale_symbols_for_file(
-        &self,
-        file_id: Uuid,
-        current_symbols: &[(String, String)],
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        let rows = sqlx::query(
-            "SELECT id, name, kind FROM symbols WHERE file_id = ? AND valid_to IS NULL",
-        )
-        .bind(file_id.to_string())
-        .fetch_all(&self.pool)
+        .bind(&file_id)
+        .bind(&rid)
+        .bind(&obs.path)
+        .bind(&obs.content_hash)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
         .await?;
 
-        for row in rows {
-            let name: String = row.get("name");
-            let kind: String = row.get("kind");
-            let is_current = current_symbols
-                .iter()
-                .any(|(current_name, current_kind)| current_name == &name && current_kind == &kind);
-
-            if !is_current {
-                let id: String = row.get("id");
-                sqlx::query("UPDATE symbols SET valid_to = ? WHERE id = ?")
-                    .bind(valid_to)
-                    .bind(id)
-                    .execute(&self.pool)
-                    .await?;
+        // The first symbol of a name (by position) stands for it in this file.
+        let mut by_name: std::collections::HashMap<&str, (usize, String)> =
+            std::collections::HashMap::new();
+        for s in &obs.symbols {
+            let id = Uuid::new_v4().to_string();
+            let decorators = (!s.decorators.is_empty())
+                .then(|| serde_json::to_string(&s.decorators).ok())
+                .flatten();
+            sqlx::query(
+                r#"INSERT INTO symbols
+                   (id, file_id, name, kind, line, end_line, signature, return_type,
+                    visibility, is_async, complexity, decorators, ingested_at, valid_from)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
+            )
+            .bind(&id)
+            .bind(&file_id)
+            .bind(&s.name)
+            .bind(&s.kind)
+            .bind(s.start_line as i64)
+            .bind(s.end_line as i64)
+            .bind(&s.signature)
+            .bind(&s.return_type)
+            .bind(&s.visibility)
+            .bind(s.is_async as i64)
+            .bind(s.complexity)
+            .bind(decorators)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            let entry = by_name.entry(s.name.as_str()).or_insert((s.start_line, id.clone()));
+            if s.start_line < entry.0 {
+                *entry = (s.start_line, id);
             }
         }
 
-        Ok(())
-    }
-
-    /// Set `valid_to` on a specific open symbol. No-op if no open record matches.
-    pub async fn close_symbol_by_name(
-        &self,
-        file_id: Uuid,
-        name: &str,
-        kind: &str,
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE symbols SET valid_to = ? WHERE file_id = ? AND name = ? AND kind = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(file_id.to_string())
-        .bind(name)
-        .bind(kind)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Back-date `valid_from` on an open symbol if the stored value is later than `new_valid_from`.
-    pub async fn backdate_symbol_valid_from(
-        &self,
-        file_id: Uuid,
-        name: &str,
-        kind: &str,
-        new_valid_from: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE symbols SET valid_from = ? WHERE file_id = ? AND name = ? AND kind = ? AND valid_to IS NULL AND valid_from > ?",
-        )
-        .bind(new_valid_from)
-        .bind(file_id.to_string())
-        .bind(name)
-        .bind(kind)
-        .bind(new_valid_from)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn find_files_with_symbol(
-        &self,
-        repo_id: Uuid,
-        symbol_name: &str,
-        valid_at: Option<&str>,
-    ) -> Result<Vec<String>, Error> {
-        let at = valid_at.unwrap_or("9999-12-31T23:59:59Z");
-
-        let rows = sqlx::query(
-            r#"SELECT f.path
-               FROM files f
-               JOIN symbols s ON s.file_id = f.id
-               WHERE f.repo_id = ?
-                 AND s.name = ?
-                 AND s.valid_from <= ?
-                 AND (s.valid_to IS NULL OR s.valid_to > ?)"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(symbol_name)
-        .bind(at)
-        .bind(at)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows.iter().map(|r| r.get::<String, _>("path")).collect())
-    }
-
-    /// Resolve a live symbol name to `(file_path, start_line, end_line)` when
-    /// exactly one live symbol carries that name. Used by anchor verification to
-    /// re-locate a `SymbolQn` anchor at the current index.
-    pub async fn resolve_symbol_span(
-        &self,
-        repo_id: Uuid,
-        name: &str,
-    ) -> Result<Option<(String, u32, u32)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT f.path AS path, s.line AS line, s.end_line AS end_line
-               FROM symbols s JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ? AND s.name = ? AND s.valid_to IS NULL"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(name)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if rows.len() != 1 {
-            return Ok(None);
+        for (ordinal, r) in obs.refs.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO symbol_refs (file_id, ordinal, from_name, to_name, to_file, edge_type, recv)
+                 VALUES (?,?,?,?,?,?,?)",
+            )
+            .bind(&file_id)
+            .bind(ordinal as i64)
+            .bind(&r.from_name)
+            .bind(&r.to_name)
+            .bind(&r.to_file)
+            .bind(r.edge_type)
+            .bind(&r.recv)
+            .execute(&mut *tx)
+            .await?;
         }
-        let r = &rows[0];
-        let path: String = r.get("path");
-        let line: i64 = r.get("line");
-        let end_line: Option<i64> = r.get("end_line");
-        let start = line.max(1) as u32;
-        let end = end_line.unwrap_or(line).max(line) as u32;
-        Ok(Some((path, start, end)))
+        for b in &obs.bindings {
+            sqlx::query(
+                "INSERT INTO symbol_bindings (file_id, scope, var, type_name) VALUES (?,?,?,?)",
+            )
+            .bind(&file_id)
+            .bind(&b.scope)
+            .bind(&b.var)
+            .bind(&b.type_name)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for route in &obs.routes {
+            let handler_id = route
+                .handler_name
+                .as_deref()
+                .and_then(|h| by_name.get(h))
+                .map(|(_, id)| id.clone());
+            let resolution = match (&route.handler_name, &handler_id) {
+                (None, _) => "no-handler",
+                (Some(_), Some(_)) => "handler-in-file",
+                (Some(_), None) => "handler-unresolved",
+            };
+            sqlx::query(
+                r#"INSERT INTO routes
+                   (id, repo_id, file_id, method, path, framework, handler_id, file_path, line,
+                    confidence, resolution, valid_from)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&rid)
+            .bind(&file_id)
+            .bind(&route.method)
+            .bind(&route.path)
+            .bind(&route.framework)
+            .bind(handler_id)
+            .bind(&obs.path)
+            .bind(route.line as i64)
+            .bind(1.0_f64)
+            .bind(resolution)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Close the current versions of `paths` (the files are gone or no
+    /// longer indexed), with their symbols and routes.
+    pub async fn retire_files(&self, repo_id: Uuid, paths: &[String], now: &str) -> Result<(), Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        close_file_versions(&mut tx, &repo_id.to_string(), paths, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Everything the derived graph is computed from: the repo's current file
+    /// versions and what was observed in them.
+    pub async fn current_observations(&self, repo_id: Uuid) -> Result<Observations, Error> {
+        let rid = repo_id.to_string();
+        let files = sqlx::query("SELECT id, path FROM files WHERE repo_id = ? AND valid_to IS NULL")
+            .bind(&rid)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("path")))
+            .collect();
+        let symbols = sqlx::query(
+            r#"SELECT s.id, s.file_id, s.name, s.kind, s.line, s.end_line
+               FROM symbols s JOIN files f ON f.id = s.file_id
+               WHERE f.repo_id = ? AND f.valid_to IS NULL"#,
+        )
+        .bind(&rid)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| ObsSymbol {
+            id: r.get("id"),
+            file_id: r.get("file_id"),
+            name: r.get("name"),
+            kind: r.get("kind"),
+            line: r.get("line"),
+            end_line: r.get("end_line"),
+        })
+        .collect();
+        let refs = sqlx::query(
+            r#"SELECT r.file_id, r.from_name, r.to_name, r.to_file, r.edge_type, r.recv
+               FROM symbol_refs r JOIN files f ON f.id = r.file_id
+               WHERE f.repo_id = ? AND f.valid_to IS NULL
+               ORDER BY r.file_id, r.ordinal"#,
+        )
+        .bind(&rid)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| ObsRef {
+            file_id: r.get("file_id"),
+            from_name: r.get("from_name"),
+            to_name: r.get("to_name"),
+            to_file: r.get("to_file"),
+            edge_type: r.get("edge_type"),
+            recv: r.get("recv"),
+        })
+        .collect();
+        let bindings = sqlx::query(
+            r#"SELECT b.file_id, b.scope, b.var, b.type_name
+               FROM symbol_bindings b JOIN files f ON f.id = b.file_id
+               WHERE f.repo_id = ? AND f.valid_to IS NULL"#,
+        )
+        .bind(&rid)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| ObsBinding {
+            file_id: r.get("file_id"),
+            scope: r.get("scope"),
+            var: r.get("var"),
+            type_name: r.get("type_name"),
+        })
+        .collect();
+        Ok(Observations { files, symbols, refs, bindings })
+    }
+
+    /// Bring the open `symbol_edges` and `file_imports` rows in line with a
+    /// fresh derivation: rows no longer derived are closed, newly derived
+    /// ones inserted, unchanged ones left alone. One transaction. Returns
+    /// `(closed, inserted)`.
+    pub async fn reconcile_derived_graph(
+        &self,
+        repo_id: Uuid,
+        edges: &[DerivedEdge],
+        imports: &[DerivedImport],
+        now: &str,
+    ) -> Result<(usize, usize), Error> {
+        let rid = repo_id.to_string();
+        let open_edges: Vec<(String, String)> = sqlx::query(
+            "SELECT id, from_id, to_id, to_name, edge_type, confidence, resolution
+             FROM symbol_edges WHERE repo_id = ? AND valid_to IS NULL",
+        )
+        .bind(&rid)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let key = format!(
+                "{}|{}|{}|{}|{}|{:.2}",
+                r.get::<String, _>("from_id"),
+                r.get::<String, _>("edge_type"),
+                r.get::<Option<String>, _>("to_id").unwrap_or_default(),
+                r.get::<Option<String>, _>("to_name").unwrap_or_default(),
+                r.get::<String, _>("resolution"),
+                r.get::<f64, _>("confidence"),
+            );
+            (r.get("id"), key)
+        })
+        .collect();
+        let open_imports: Vec<(String, String)> = sqlx::query(
+            "SELECT id, from_file_id, imported_name, module_spec, to_file_id, to_symbol_id
+             FROM file_imports WHERE repo_id = ? AND valid_to IS NULL",
+        )
+        .bind(&rid)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let key = format!(
+                "{}|{}|{}|{}|{}",
+                r.get::<String, _>("from_file_id"),
+                r.get::<String, _>("imported_name"),
+                r.get::<Option<String>, _>("module_spec").unwrap_or_default(),
+                r.get::<Option<String>, _>("to_file_id").unwrap_or_default(),
+                r.get::<Option<String>, _>("to_symbol_id").unwrap_or_default(),
+            );
+            (r.get("id"), key)
+        })
+        .collect();
+
+        let want_edges: std::collections::HashSet<String> = edges.iter().map(DerivedEdge::key).collect();
+        let want_imports: std::collections::HashSet<String> =
+            imports.iter().map(DerivedImport::key).collect();
+        let have_edges: std::collections::HashSet<&str> =
+            open_edges.iter().map(|(_, k)| k.as_str()).collect();
+        let have_imports: std::collections::HashSet<&str> =
+            open_imports.iter().map(|(_, k)| k.as_str()).collect();
+
+        let mut closed = 0;
+        let mut inserted = 0;
+        let mut tx = self.begin_write().await?;
+        for (id, key) in &open_edges {
+            if !want_edges.contains(key) {
+                sqlx::query("UPDATE symbol_edges SET valid_to = ? WHERE id = ?")
+                    .bind(now)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                closed += 1;
+            }
+        }
+        for (id, key) in &open_imports {
+            if !want_imports.contains(key) {
+                sqlx::query("UPDATE file_imports SET valid_to = ? WHERE id = ?")
+                    .bind(now)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                closed += 1;
+            }
+        }
+        for e in edges.iter().filter(|e| !have_edges.contains(e.key().as_str())) {
+            sqlx::query(
+                r#"INSERT INTO symbol_edges
+                   (id, repo_id, from_id, to_id, to_name, edge_type, confidence, resolution, valid_from)
+                   VALUES (?,?,?,?,?,?,?,?,?)"#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&rid)
+            .bind(&e.from_id)
+            .bind(&e.to_id)
+            .bind(&e.to_name)
+            .bind(&e.edge_type)
+            .bind(e.confidence)
+            .bind(e.resolution)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
+        }
+        for i in imports.iter().filter(|i| !have_imports.contains(i.key().as_str())) {
+            sqlx::query(
+                r#"INSERT INTO file_imports
+                   (id, repo_id, from_file_id, imported_name, module_spec, to_file_id, to_symbol_id, valid_from)
+                   VALUES (?,?,?,?,?,?,?,?)"#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&rid)
+            .bind(&i.from_file_id)
+            .bind(&i.imported_name)
+            .bind(&i.module_spec)
+            .bind(&i.to_file_id)
+            .bind(&i.to_symbol_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
+        }
+        tx.commit().await?;
+        Ok((closed, inserted))
+    }
+
+    /// Bring the open communities in line with a fresh detection. A
+    /// community's identity is its member set: one whose members are
+    /// unchanged is left alone. `communities` holds `(label, member ids)`.
+    pub async fn reconcile_communities(
+        &self,
+        repo_id: Uuid,
+        communities: &[(String, Vec<String>)],
+        now: &str,
+    ) -> Result<(), Error> {
+        let rid = repo_id.to_string();
+        let rows = sqlx::query(
+            r#"SELECT c.id AS id, cm.symbol_id AS symbol_id
+               FROM communities c JOIN community_members cm ON cm.community_id = c.id
+               WHERE c.repo_id = ? AND c.valid_to IS NULL"#,
+        )
+        .bind(&rid)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut open: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for r in rows {
+            open.entry(r.get("id")).or_default().push(r.get("symbol_id"));
+        }
+        let member_key = |ids: &[String]| {
+            let mut v = ids.to_vec();
+            v.sort();
+            v.join(",")
+        };
+        let open_by_key: std::collections::HashMap<String, String> = open
+            .iter()
+            .map(|(id, members)| (member_key(members), id.clone()))
+            .collect();
+        let wanted: std::collections::HashSet<String> =
+            communities.iter().map(|(_, m)| member_key(m)).collect();
+
+        let mut tx = self.begin_write().await?;
+        // Communities left with no member rows are closed too.
+        sqlx::query(
+            "UPDATE communities SET valid_to = ?1 WHERE repo_id = ?2 AND valid_to IS NULL
+               AND id NOT IN (SELECT community_id FROM community_members)",
+        )
+        .bind(now)
+        .bind(&rid)
+        .execute(&mut *tx)
+        .await?;
+        for (key, id) in &open_by_key {
+            if !wanted.contains(key) {
+                sqlx::query("UPDATE communities SET valid_to = ? WHERE id = ?")
+                    .bind(now)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        for (label, members) in communities {
+            if open_by_key.contains_key(&member_key(members)) {
+                continue;
+            }
+            let id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO communities (id, repo_id, label, size, valid_from) VALUES (?,?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(&rid)
+            .bind(label)
+            .bind(members.len() as i64)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            for m in members {
+                sqlx::query("INSERT INTO community_members (community_id, symbol_id) VALUES (?,?)")
+                    .bind(&id)
+                    .bind(m)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -553,272 +510,37 @@ impl SqliteStore {
     // Symbol edges (call graph)
     // -----------------------------------------------------------------------
 
-    /// Return the UUID of a live symbol in `file_id` matching `name` and `kind` prefix.
-    pub async fn find_symbol_id_in_file(
-        &self,
-        file_id: Uuid,
-        name: &str,
-    ) -> Result<Option<Uuid>, Error> {
-        let row = sqlx::query(
-            "SELECT id FROM symbols WHERE file_id = ? AND name = ? AND valid_to IS NULL LIMIT 1",
-        )
-        .bind(file_id.to_string())
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(|r| {
-            let s: String = r.get("id");
-            Uuid::parse_str(&s).map_err(|e| Error::Parse(e.to_string()))
-        })
-        .transpose()
-    }
-
-    /// Return the UUID of the unique symbol with `name` in `repo_id`, if exactly one exists.
-    /// Confidence: 0.75 (repo-wide unique name, tier 3).
-    pub async fn find_unique_symbol_id_in_repo(
-        &self,
-        repo_id: Uuid,
-        name: &str,
-    ) -> Result<Option<Uuid>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT s.id FROM symbols s
-               JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ? AND s.name = ? AND s.valid_to IS NULL"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(name)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if rows.len() != 1 {
-            return Ok(None);
-        }
-
-        let s: String = rows[0].get("id");
-        Ok(Some(
-            Uuid::parse_str(&s).map_err(|e| Error::Parse(e.to_string()))?,
-        ))
-    }
-
-    /// Insert a symbol edge. If an identical live edge already exists, skip.
-    pub async fn insert_symbol_edge(&self, edge: &SymbolEdge) -> Result<(), Error> {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO symbol_edges
-               (id, repo_id, from_id, to_id, to_name, edge_type, confidence, valid_from, resolution)
-               VALUES (?,?,?,?,?,?,?,?,?)"#,
-        )
-        .bind(edge.id.to_string())
-        .bind(edge.repo_id.to_string())
-        .bind(edge.from_id.to_string())
-        .bind(edge.to_id.map(|u| u.to_string()))
-        .bind(&edge.to_name)
-        .bind(&edge.edge_type)
-        .bind(edge.confidence)
-        .bind(&edge.valid_from)
-        .bind(&edge.resolution)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Remove the live call / import / type edges originating from `from_id` (when
-    /// a file is re-ingested). `contains` edges are structural and owned by
-    /// [`Self::close_contains_edges_for_file`]: this must not close them, or a
-    /// container with an edge of its own (a class with a base class) would lose
-    /// the `contains` edges emitted for it moments earlier.
-    pub async fn close_stale_edges_for_symbol(
-        &self,
-        from_id: Uuid,
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE symbol_edges SET valid_to = ?
-              WHERE from_id = ? AND valid_to IS NULL AND edge_type != 'contains'",
-        )
-        .bind(valid_to)
-        .bind(from_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Fetch all live symbol edges with unresolved targets (to_id IS NULL).
-    /// Returns (edge_id, from_id, to_name, edge_type) tuples.
-    pub async fn fetch_unresolved_symbol_edges(
-        &self,
-        repo_id: Uuid,
-    ) -> Result<Vec<(Uuid, Uuid, String, String)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT id AS edge_id, from_id, to_name, edge_type
-               FROM symbol_edges
-               WHERE repo_id = ? AND to_id IS NULL AND valid_to IS NULL
-                 AND to_name IS NOT NULL
-               LIMIT 10000"#,
-        )
-        .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            let edge_id_s: String = row.get("edge_id");
-            let from_id_s: String = row.get("from_id");
-            let to_name: String = row.get("to_name");
-            let edge_type: String = row.get("edge_type");
-            if let (Ok(eid), Ok(fid)) =
-                (Uuid::parse_str(&edge_id_s), Uuid::parse_str(&from_id_s))
-            {
-                result.push((eid, fid, to_name, edge_type));
-            }
-        }
-        Ok(result)
-    }
-
-    /// Fill in a previously-unresolved symbol edge with a resolved target.
-    pub async fn resolve_symbol_edge(
-        &self,
-        edge_id: Uuid,
-        to_id: Uuid,
-        confidence: f64,
-        resolution: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE symbol_edges SET to_id = ?, confidence = ?, resolution = ? WHERE id = ?",
-        )
-            .bind(to_id.to_string())
-            .bind(confidence)
-            .bind(resolution)
-            .bind(edge_id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Resolve `type_name::member_name` to a symbol UUID via `contains` edges:
-    /// the unique live symbol named `member_name` contained by a live symbol named
-    /// `type_name` in this repo. Returns `None` unless exactly one match exists.
-    /// Confidence tier: receiver-type resolution (0.9).
-    pub async fn find_symbol_id_by_type_and_name(
-        &self,
-        repo_id: Uuid,
-        type_name: &str,
-        member_name: &str,
-    ) -> Result<Option<Uuid>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT DISTINCT m.id AS id
-               FROM symbols t
-               JOIN symbol_edges e
-                 ON e.from_id = t.id AND e.edge_type = 'contains' AND e.valid_to IS NULL
-               JOIN symbols m
-                 ON m.id = e.to_id AND m.valid_to IS NULL
-               JOIN files f ON f.id = t.file_id
-               WHERE f.repo_id = ? AND t.valid_to IS NULL
-                 AND t.name = ? AND m.name = ?"#,
-        )
-        .bind(repo_id.to_string())
-        .bind(type_name)
-        .bind(member_name)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if rows.len() != 1 {
-            return Ok(None);
-        }
-        let s: String = rows[0].get("id");
-        Ok(Some(
-            Uuid::parse_str(&s).map_err(|e| Error::Parse(e.to_string()))?,
-        ))
-    }
-
-    /// Close (bitemporally end) all live `file_imports` rows for a source file,
-    /// called before re-inserting them on re-ingest.
-    pub async fn close_stale_file_imports_for_file(
-        &self,
-        from_file_id: Uuid,
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE file_imports SET valid_to = ? WHERE from_file_id = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(from_file_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Insert a resolved import row. Idempotent on `(from_file_id, imported_name, valid_from)`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_file_import(
-        &self,
-        repo_id: Uuid,
-        from_file_id: Uuid,
-        imported_name: &str,
-        module_spec: Option<&str>,
-        to_file_id: Option<Uuid>,
-        to_symbol_id: Option<Uuid>,
-        valid_from: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO file_imports
-               (id, repo_id, from_file_id, imported_name, module_spec, to_file_id, to_symbol_id, valid_from)
-               VALUES (?,?,?,?,?,?,?,?)"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(repo_id.to_string())
-        .bind(from_file_id.to_string())
-        .bind(imported_name)
-        .bind(module_spec)
-        .bind(to_file_id.map(|u| u.to_string()))
-        .bind(to_symbol_id.map(|u| u.to_string()))
-        .bind(valid_from)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Given a set of file paths, return the set of file paths that have symbols
-    /// which call symbols defined in the given files (one hop). Used for expanding
-    /// the affected-file set in `inspect_change`.
+    /// Files with a symbol that calls one defined in `file_paths` (one hop),
+    /// as believed at `valid_at`. Only calls resolved with confidence 0.5 or
+    /// better: an unresolved name is not a caller.
     pub async fn find_one_hop_caller_files(
         &self,
         repo_id: Uuid,
         file_paths: &[String],
+        valid_at: Option<&str>,
     ) -> Result<Vec<String>, Error> {
-        if file_paths.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Build placeholders for the IN clause.
-        let placeholders = file_paths
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let sql = format!(
+        let at = valid_at.unwrap_or("9999-12-31T23:59:59Z");
+        let paths = serde_json::to_string(file_paths).expect("strings serialize");
+        Ok(sqlx::query_scalar(
             r#"SELECT DISTINCT f_caller.path
                FROM files f_callee
                JOIN symbols s_callee ON s_callee.file_id = f_callee.id
-               JOIN symbol_edges se ON se.to_id = s_callee.id
+               JOIN resolved_symbol_edges se ON se.to_id = s_callee.id
                JOIN symbols s_caller ON s_caller.id = se.from_id
                JOIN files f_caller ON f_caller.id = s_caller.file_id
-               WHERE f_callee.repo_id = ?
-                 AND f_callee.path IN ({})
-                 AND s_callee.valid_to IS NULL
-                 AND se.valid_to IS NULL
-                 AND s_caller.valid_to IS NULL"#,
-            placeholders
-        );
-
-        let mut q = sqlx::query(&sql).bind(repo_id.to_string());
-        for path in file_paths {
-            q = q.bind(path.as_str());
-        }
-
-        let rows = q.fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(|r| r.get::<String, _>("path")).collect())
+               WHERE f_callee.repo_id = ?1
+                 AND f_callee.path IN (SELECT value FROM json_each(?2))
+                 AND se.edge_type = 'calls' AND se.confidence >= 0.5
+                 AND s_callee.valid_from <= ?3 AND (s_callee.valid_to IS NULL OR s_callee.valid_to > ?3)
+                 AND se.valid_from <= ?3 AND (se.valid_to IS NULL OR se.valid_to > ?3)
+                 AND s_caller.valid_from <= ?3 AND (s_caller.valid_to IS NULL OR s_caller.valid_to > ?3)
+               ORDER BY f_caller.path"#,
+        )
+        .bind(repo_id.to_string())
+        .bind(paths)
+        .bind(at)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Return true if the repository has any symbol edges (call graph available).
@@ -837,58 +559,6 @@ impl SqliteStore {
     // -----------------------------------------------------------------------
     // Routes
     // -----------------------------------------------------------------------
-
-    pub async fn insert_route(
-        &self,
-        id: Uuid,
-        repo_id: Uuid,
-        method: Option<&str>,
-        path: &str,
-        framework: Option<&str>,
-        handler_id: Option<Uuid>,
-        file_path: &str,
-        line: i64,
-        confidence: f64,
-        valid_from: &str,
-        resolution: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            r#"INSERT OR IGNORE INTO routes
-               (id, repo_id, method, path, framework, handler_id, file_path, line, confidence, valid_from, resolution)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-        )
-        .bind(id.to_string())
-        .bind(repo_id.to_string())
-        .bind(method)
-        .bind(path)
-        .bind(framework)
-        .bind(handler_id.map(|h| h.to_string()))
-        .bind(file_path)
-        .bind(line)
-        .bind(confidence)
-        .bind(valid_from)
-        .bind(resolution)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn close_stale_routes_for_file(
-        &self,
-        repo_id: Uuid,
-        file_path: &str,
-        valid_to: &str,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE routes SET valid_to = ? WHERE repo_id = ? AND file_path = ? AND valid_to IS NULL",
-        )
-        .bind(valid_to)
-        .bind(repo_id.to_string())
-        .bind(file_path)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
 
     pub async fn find_routes_for_repo(
         &self,
@@ -914,4 +584,33 @@ impl SqliteStore {
         Ok(result)
     }
 
+}
+
+/// Close the current versions of `paths` with their symbols and routes.
+async fn close_file_versions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    repo_id: &str,
+    paths: &[String],
+    now: &str,
+) -> Result<(), Error> {
+    for path in paths {
+        let Some(file_id): Option<String> = sqlx::query_scalar(
+            "SELECT id FROM files WHERE repo_id = ? AND path = ? AND valid_to IS NULL",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            continue;
+        };
+        for sql in [
+            "UPDATE symbols SET valid_to = ?1 WHERE file_id = ?2 AND valid_to IS NULL",
+            "UPDATE routes SET valid_to = ?1 WHERE file_id = ?2 AND valid_to IS NULL",
+            "UPDATE files SET valid_to = ?1 WHERE id = ?2",
+        ] {
+            sqlx::query(sql).bind(now).bind(&file_id).execute(&mut **tx).await?;
+        }
+    }
+    Ok(())
 }

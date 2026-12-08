@@ -5,8 +5,10 @@ use chrono::Utc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::tools::UnresolvedReport;
 use crate::error::Error;
 use crate::storage::SqliteStore;
+use crate::tools::ambiguity_warning;
 
 // ---------------------------------------------------------------------------
 // Input
@@ -16,8 +18,11 @@ use crate::storage::SqliteStore;
 pub struct TraceCallPathParams {
     /// Absolute path to the repository root.
     pub repo_path: String,
-    /// Symbol name to start from. Exact match first, then suffix match.
+    /// Exact name of the symbol to start from.
     pub symbol_name: String,
+    /// Defining file (repo-relative), to pick one of several same-named symbols.
+    #[serde(default)]
+    pub file: Option<String>,
     /// Traversal direction.
     #[serde(default = "default_direction")]
     pub direction: TraceDirection,
@@ -58,6 +63,9 @@ fn default_min_confidence() -> f64 {
 pub struct TraceCallPathResult {
     pub root: Option<SymbolRef>,
     pub chain: Vec<ChainNode>,
+    /// Relationships of the root and the chain that were not followed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<UnresolvedReport>,
     pub truncated: bool,
     pub warnings: Vec<String>,
 }
@@ -81,6 +89,11 @@ pub struct ChainNode {
     pub via_edge: String,
     pub depth: u32,
     pub confidence: f64,
+    /// Set when the build calls this relationship structurally unlikely (the
+    /// directories say the caller's package does not reach the callee's) without
+    /// excluding it: no compiler was observed on one of the files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualification: Option<&'static str>,
     /// Compact location anchor: "file:line name"
     pub anchor: String,
 }
@@ -113,17 +126,25 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     // Resolve symbol
-    let root = store
-        .find_symbol_ref_by_name(repo.id, &params.symbol_name, valid_at)
+    let mut named = store
+        .symbols_named(repo.id, &params.symbol_name, Some(valid_at))
         .await?;
-
-    let Some(root_ref) = root else {
+    if let Some(file) = &params.file {
+        let file = file.replace('\\', "/");
+        named.retain(|s| s.file == file);
+    }
+    let mut warnings = vec![];
+    if named.len() > 1 {
+        warnings.push(ambiguity_warning(&params.symbol_name, &named));
+    }
+    let Some(root_ref) = named.into_iter().next() else {
         return Ok(TraceCallPathResult {
             root: None,
             chain: vec![],
+            unresolved: None,
             truncated: false,
             warnings: vec![format!(
                 "symbol '{}' not found in repository",
@@ -192,10 +213,34 @@ pub async fn run(
                 via_edge: edge.edge_type.clone(),
                 depth: depth + 1,
                 confidence: edge.confidence,
+                qualification: edge.qualified.then_some("no-declared-dependency"),
             });
 
             queue.push_back((neighbor_id.clone(), depth + 1));
         }
+    }
+
+    // The build topology is recorded as of when it was read: Weaver cannot say
+    // what it was before, so an earlier question gets no build qualification.
+    if let (Some(_), Some(recorded)) = (params.valid_at.as_deref(), store.build_recorded_at(repo.id).await?) {
+        if valid_at < recorded.as_str() {
+            warnings.push(format!(
+                "valid_at is before the build topology was recorded ({recorded}): no relationship is qualified by the build, since the topology of that time is not known"
+            ));
+        }
+    }
+    warnings.extend(crate::tools::freshness::graph_behind_warning(store, repo.id).await?);
+    let walked: Vec<String> = visited.into_iter().collect();
+    let unresolved = UnresolvedReport::of(
+        store
+            .unsettled_relations(repo.id, &walked, &params.direction, valid_at)
+            .await?,
+    );
+    if let Some(u) = unresolved.as_ref().filter(|u| u.total > 0) {
+        warnings.push(format!(
+            "{} relationship(s) could not be resolved to one symbol and were not followed; see unresolved",
+            u.total
+        ));
     }
 
     Ok(TraceCallPathResult {
@@ -207,8 +252,9 @@ pub async fn run(
             line: root_ref.line,
         }),
         chain,
+        unresolved,
         truncated,
-        warnings: vec![],
+        warnings,
     })
 }
 
@@ -270,6 +316,7 @@ mod tests {
             TraceCallPathParams {
                 repo_path: repo.to_string_lossy().to_string(),
                 symbol_name: "a".to_string(),
+                file: None,
                 direction: TraceDirection::Outbound,
                 max_depth: 4,
                 min_confidence: 0.1,

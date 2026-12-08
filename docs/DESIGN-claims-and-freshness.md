@@ -2,8 +2,11 @@
 
 ## Status
 
-Draft v2 — Phase 4 candidate. Supersedes the earlier open requirement for
-evidence-span population and the tracked gap
+Historical design draft. Where it differs from the code (for example the `cached`
+verify mode, removed per docs/REFACTOR.md D28), TECHNICAL_BEHAVIOR.md is current.
+
+Draft v2 — Phase 4 candidate. Supersedes the "Open Requirements" in
+the requirements document (not included in this tree) (evidence-span population) and the tracked gap
 "`evidence_spans` population: not implemented" in `TECHNICAL_BEHAVIOR.md`.
 
 v2 revision incorporates two pieces of prior art:
@@ -153,7 +156,7 @@ REQ-053: Weaver must decompose recorded decisions, constraints, and observed
 leads into individually addressable claims, each with an evidence grade.
 
 Acceptance:
-- `sync_adrs_from_git` and `record_decision_episode` populate `claims` for every
+- `sync_adrs_from_git` and `record_observation` populate `claims` for every
   decision and constraint they store; `synthesize_adr_leads` populates one
   `observation` claim per lead.
 - ADR-parsed and tree-sitter-derived claims may be graded `proven`; every
@@ -434,7 +437,7 @@ pub struct RebuildObligation {
 
 ---
 
-## Components (spec + role)
+## Components (spec + role, per AGENTS.md)
 
 | Component | Spec | Role |
 |---|---|---|
@@ -617,7 +620,7 @@ is orthogonal: a `partial` claim was never strongly grounded even when `fresh`.
   `inspect_change_against_decisions` defaults to `"strict"`.
 - **New tool `verify_claims`** — given an ADR id, decision id, or file path,
   return full anchor + verification + disposition + completeness detail at a ref.
-  Debugging counterpart to the inline manifest, as `explain_answer` is to `query`.
+  Debugging counterpart to the inline manifest, as `explain: true` is to `query`.
 - **New tool `verify_index_integrity`** — off-hot-path oracle (NFR-004): full
   re-sync into a scratch db, compare the declared-fact projection
   (decisions, constraints, links, edges, symbols with source anchors) to the
@@ -638,7 +641,7 @@ is orthogonal: a `partial` claim was never strongly grounded even when `fresh`.
 | Tool | New behavior |
 |---|---|
 | `sync_adrs_from_git` | Per decision: one `decision` claim, `evidence_grade = proven` (deterministic parse), anchored to the ADR "Decision" section. Per constraint: one `constraint` claim with polarity, `proven`, anchored to the obligation sentence. Per file mention resolving to an indexed symbol: a `symbol` anchor (leaf qn) on the decision claim. `read_set` = the ADR sections + mentioned files. |
-| `record_decision_episode` | Per stored decision/constraint: one claim, `evidence_grade = partial` (LLM extraction) or `proven` if the caller supplied structured text verbatim, anchored to the cited char range of `content`. On dedup-merge, new anchors attach to the surviving decision's existing claim. `read_set` = episode content span(s). |
+| `record_observation` (with `decisions`) | Per stored decision/constraint: one claim, `evidence_grade = partial` (stated by an agent; not a deterministic parse) or `proven` if the caller supplied structured text verbatim, anchored to the cited char range of `content`. On dedup-merge, new anchors attach to the surviving decision's existing claim. `read_set` = episode content span(s). |
 | `synthesize_adr_leads` | One `observation` claim per lead, `evidence_grade = partial`, anchored to the symbol spans named in `affected_files`. `read_set` = those files + injected context files. |
 | `sync_commits_from_git` | On a commit→decision link, add a `commit` anchor to the decision claim (SHA locator, `evidence_grade` unchanged on the claim; the link claim itself is `partial` for keyword-overlap, `proven` for explicit ADR-ID match). |
 | `ingest_symbols` | After the content-hash pass, opportunistically re-verify anchors for changed files at HEAD so the next `cached` manifest is warm. Update `index_lanes` for the `symbol` lane. |
@@ -730,7 +733,8 @@ rather than a separate `index_manifest` tool — KISS, one surface for lane stat
 
 Docs updated per step: `README.md` (Phase 4 list, tool docs, response shape),
 `TECHNICAL_BEHAVIOR.md` (per-tool sections, migration list, close the
-`evidence_spans` gap).
+`evidence_spans` gap), the requirements document (not included in this tree) (REQ-053..058, component
+table, remove the two Open Requirements).
 
 ## Open questions
 

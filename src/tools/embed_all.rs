@@ -3,7 +3,6 @@ use std::sync::Arc;
 use futures::stream::{self, StreamExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::embeddings::{pack_f32, provider_from_env, EmbeddingProvider};
 use crate::error::Error;
@@ -32,12 +31,7 @@ const CONCURRENCY: usize = 8;
 #[derive(Debug, Serialize)]
 pub struct EmbedAllResult {
     pub decisions_embedded: usize,
-    pub constraints_embedded: usize,
-    pub episodes_embedded: usize,
     pub commits_embedded: usize,
-    pub pull_requests_embedded: usize,
-    pub symbols_embedded: usize,
-    pub entity_nodes_embedded: usize,
     pub warnings: Vec<String>,
     pub warnings_total: usize,
 }
@@ -65,12 +59,7 @@ pub async fn run(store: &Arc<SqliteStore>, params: EmbedAllParams) -> Result<Emb
         None => {
             return Ok(EmbedAllResult {
                 decisions_embedded: 0,
-                constraints_embedded: 0,
-                episodes_embedded: 0,
                 commits_embedded: 0,
-                pull_requests_embedded: 0,
-                symbols_embedded: 0,
-                entity_nodes_embedded: 0,
                 warnings: vec![
                     "No embedding provider configured (WEAVER_EMBEDDING_PROVIDER not set). \
                      Set it to 'lmstudio', 'ollama', or 'openai' before running embed_all."
@@ -86,12 +75,7 @@ pub async fn run(store: &Arc<SqliteStore>, params: EmbedAllParams) -> Result<Emb
 
     let mut warnings = Vec::new();
     let mut decisions_embedded = 0usize;
-    let mut constraints_embedded = 0usize;
-    let mut episodes_embedded = 0usize;
     let mut commits_embedded = 0usize;
-    let mut pull_requests_embedded = 0usize;
-    let mut symbols_embedded = 0usize;
-    let mut entity_nodes_embedded = 0usize;
 
     // Decisions
     let items = store.fetch_decisions_without_embeddings(repo.id).await?;
@@ -116,62 +100,6 @@ pub async fn run(store: &Arc<SqliteStore>, params: EmbedAllParams) -> Result<Emb
     for o in outcomes {
         match o {
             Ok(true) => decisions_embedded += 1,
-            Err(w) => warnings.push(w),
-            _ => {}
-        }
-    }
-
-    // Constraints
-    let items = store.fetch_constraints_without_embeddings(repo.id).await?;
-    let outcomes: Vec<Result<bool, String>> = stream::iter(items)
-        .map(|(id, text)| {
-            let store = store.clone();
-            let provider = provider.clone();
-            async move {
-                match provider.embed_chunked(&text, chunk_size).await {
-                    Ok(vec) if !vec.is_empty() => {
-                        let blob = pack_f32(&vec);
-                        Ok(store.update_constraint_embedding(id, &blob).await.is_ok())
-                    }
-                    Ok(_) => Err(format!("constraint {id}: embedding was empty")),
-                    Err(e) => Err(format!("constraint {id}: {e}")),
-                }
-            }
-        })
-        .buffer_unordered(CONCURRENCY)
-        .collect()
-        .await;
-    for o in outcomes {
-        match o {
-            Ok(true) => constraints_embedded += 1,
-            Err(w) => warnings.push(w),
-            _ => {}
-        }
-    }
-
-    // Episodes
-    let items = store.fetch_episodes_without_embeddings(repo.id).await?;
-    let outcomes: Vec<Result<bool, String>> = stream::iter(items)
-        .map(|(id, content)| {
-            let store = store.clone();
-            let provider = provider.clone();
-            async move {
-                match provider.embed_chunked(&content, chunk_size).await {
-                    Ok(vec) if !vec.is_empty() => {
-                        let blob = pack_f32(&vec);
-                        Ok(store.update_episode_embedding(id, &blob).await.is_ok())
-                    }
-                    Ok(_) => Err(format!("episode {id}: embedding was empty")),
-                    Err(e) => Err(format!("episode {id}: {e}")),
-                }
-            }
-        })
-        .buffer_unordered(CONCURRENCY)
-        .collect()
-        .await;
-    for o in outcomes {
-        match o {
-            Ok(true) => episodes_embedded += 1,
             Err(w) => warnings.push(w),
             _ => {}
         }
@@ -209,99 +137,6 @@ pub async fn run(store: &Arc<SqliteStore>, params: EmbedAllParams) -> Result<Emb
         }
     }
 
-    // Pull requests
-    let items = store.fetch_pull_requests_without_embeddings(repo.id).await?;
-    let outcomes: Vec<Result<bool, String>> = stream::iter(items)
-        .map(|(id, text)| {
-            let store = store.clone();
-            let provider = provider.clone();
-            async move {
-                if text.trim().is_empty() {
-                    return Ok(false);
-                }
-                match provider.embed_chunked(&text, chunk_size).await {
-                    Ok(vec) if !vec.is_empty() => {
-                        let blob = pack_f32(&vec);
-                        Ok(store.update_pull_request_embedding(&id, &blob).await.is_ok())
-                    }
-                    Ok(_) => Err(format!("pull_request {id}: embedding was empty")),
-                    Err(e) => Err(format!("pull_request {id}: {e}")),
-                }
-            }
-        })
-        .buffer_unordered(CONCURRENCY)
-        .collect()
-        .await;
-    for o in outcomes {
-        match o {
-            Ok(true) => pull_requests_embedded += 1,
-            Err(w) => warnings.push(w),
-            _ => {}
-        }
-    }
-
-    // Symbols
-    let items = store.fetch_symbols_without_embeddings(repo.id).await?;
-    let outcomes: Vec<Result<bool, String>> = stream::iter(items)
-        .map(|(id, name)| {
-            let store = store.clone();
-            let provider = provider.clone();
-            async move {
-                if name.trim().is_empty() {
-                    return Ok(false);
-                }
-                match provider.embed_chunked(&name, chunk_size).await {
-                    Ok(vec) if !vec.is_empty() => {
-                        let blob = pack_f32(&vec);
-                        Ok(store.update_symbol_embedding(id, &blob).await.is_ok())
-                    }
-                    Ok(_) => Err(format!("symbol {id}: embedding was empty")),
-                    Err(e) => Err(format!("symbol {id}: {e}")),
-                }
-            }
-        })
-        .buffer_unordered(CONCURRENCY)
-        .collect()
-        .await;
-    for o in outcomes {
-        match o {
-            Ok(true) => symbols_embedded += 1,
-            Err(w) => warnings.push(w),
-            _ => {}
-        }
-    }
-
-    // Entity nodes
-    let items = store.fetch_entity_nodes_without_embeddings(repo.id).await?;
-    let outcomes: Vec<Result<bool, String>> = stream::iter(items)
-        .map(|(id, name): (Uuid, String)| {
-            let store = store.clone();
-            let provider = provider.clone();
-            async move {
-                if name.trim().is_empty() {
-                    return Ok(false);
-                }
-                match provider.embed_chunked(&name, chunk_size).await {
-                    Ok(vec) if !vec.is_empty() => {
-                        let blob = pack_f32(&vec);
-                        Ok(store.update_entity_node_embedding(id, &blob).await.is_ok())
-                    }
-                    Ok(_) => Err(format!("entity_node {id}: embedding was empty")),
-                    Err(e) => Err(format!("entity_node {id}: {e}")),
-                }
-            }
-        })
-        .buffer_unordered(CONCURRENCY)
-        .collect()
-        .await;
-    for o in outcomes {
-        match o {
-            Ok(true) => entity_nodes_embedded += 1,
-            Err(w) => warnings.push(w),
-            _ => {}
-        }
-    }
-
     let warnings_total = warnings.len();
     warnings.truncate(MAX_WARNINGS);
 
@@ -309,12 +144,7 @@ pub async fn run(store: &Arc<SqliteStore>, params: EmbedAllParams) -> Result<Emb
 
     Ok(EmbedAllResult {
         decisions_embedded,
-        constraints_embedded,
-        episodes_embedded,
         commits_embedded,
-        pull_requests_embedded,
-        symbols_embedded,
-        entity_nodes_embedded,
         warnings,
         warnings_total,
     })

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::server::{ArchServer, ReloadHandle};
+use crate::server::{ArchServer, ReloadHandle, Surface};
 use crate::storage::SqliteStore;
 
 pub struct DaemonConfig {
@@ -30,7 +30,8 @@ pub async fn run(store: SqliteStore, config: DaemonConfig) -> anyhow::Result<()>
 
     tracing::info!(
         bind = %config.bind,
-        endpoint = %format!("http://{}/mcp", config.bind),
+        agent_endpoint = %format!("http://{}/mcp", config.bind),
+        full_endpoint = %format!("http://{}/admin/mcp", config.bind),
         "weaver streamable HTTP daemon listening"
     );
 
@@ -41,13 +42,15 @@ pub async fn run(store: SqliteStore, config: DaemonConfig) -> anyhow::Result<()>
         tokio::spawn(wait_for_signal(stop.clone(), reload_flag.clone()));
 
         let reload_handle = ReloadHandle::new(stop.clone(), reload_flag.clone());
-        let srv = ArchServer::with_reload(store.clone(), Some(reload_handle));
+        // Two views of one database: the agent surface at /mcp, every tool at /admin/mcp.
+        let agent = ArchServer::new(store.clone(), Surface::Agent);
+        let full = ArchServer::with_reload(store.clone(), Some(reload_handle), Surface::Full);
 
         // Clone the socket FD for this generation. When serve_once returns and
         // the clone is dropped, std_listener still holds the port open.
         let listener = tokio::net::TcpListener::from_std(std_listener.try_clone()?)?;
 
-        serve_once(srv, listener, stop).await?;
+        serve_once(agent, full, listener, stop).await?;
 
         if !reload_flag.load(Ordering::Relaxed) {
             break;
@@ -59,7 +62,8 @@ pub async fn run(store: SqliteStore, config: DaemonConfig) -> anyhow::Result<()>
 
 /// Serve one generation of the streamable-HTTP MCP service until `stop` fires.
 async fn serve_once(
-    srv: ArchServer,
+    agent: ArchServer,
+    full: ArchServer,
     listener: tokio::net::TcpListener,
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -74,12 +78,13 @@ async fn serve_once(
     session_manager.session_config.keep_alive = Some(std::time::Duration::from_secs(30 * 60));
     let session_manager = Arc::new(session_manager);
 
-    let service: StreamableHttpService<ArchServer, LocalSessionManager> =
+    let serve = |srv: ArchServer| -> StreamableHttpService<ArchServer, LocalSessionManager> {
         StreamableHttpService::new(
             move || Ok(srv.clone()),
-            session_manager,
+            session_manager.clone(),
             StreamableHttpServerConfig::default().with_cancellation_token(stop.child_token()),
-        );
+        )
+    };
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -88,7 +93,8 @@ async fn serve_once(
         .expose_headers(Any);
 
     let router = axum::Router::new()
-        .nest_service("/mcp", service)
+        .nest_service("/mcp", serve(agent))
+        .nest_service("/admin/mcp", serve(full))
         .layer(cors);
 
     axum::serve(listener, router)

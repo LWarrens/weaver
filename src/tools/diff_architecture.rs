@@ -75,7 +75,7 @@ pub async fn run(
         None => Utc::now().to_rfc3339(),
     };
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     let (decisions_added, decisions_removed) = store
         .diff_decisions_in_range(repo.id, &from_ts, &to_ts)
@@ -214,6 +214,16 @@ mod tests {
 
         let t0 = "2020-01-01T00:00:00Z";
         let t1 = "2020-01-02T00:00:00Z";
+
+        // An empty repository that has been registered, as any ingest does.
+
+        store
+
+            .upsert_repository(&dunce::canonicalize(&repo).unwrap().to_string_lossy(), None)
+
+            .await
+
+            .unwrap();
 
         let result = run(
             &store,

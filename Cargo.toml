@@ -2,6 +2,7 @@
 name = "weaver"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89" # std File::lock
 
 [lib]
 name = "weaver"
@@ -37,8 +38,6 @@ async-trait = "0.1"
 git2 = { version = "0.20", default-features = false }
 tree-sitter = "0.26"
 walkdir = "2"
-regex = "1"
-minigraf = "=1.0.0"
 text-splitter = "0.25"
 sha2 = "0.10"
 dunce = "1"

@@ -1,0 +1,235 @@
+{
+ "results": [
+  {
+   "target": {
+    "type": "RULE",
+    "rule": {
+     "name": "//absl/synchronization:synchronization",
+     "ruleClass": "cc_library",
+     "attribute": [
+      {
+       "name": "deps",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/synchronization:graphcycles_internal",
+        "//absl/synchronization:kernel_timeout_internal",
+        "//absl/base:base",
+        "//absl/base:atomic_hook",
+        "//absl/base:base_internal",
+        "//absl/base:config",
+        "//absl/base:core_headers",
+        "//absl/base:dynamic_annotations",
+        "//absl/base:malloc_internal",
+        "//absl/base:nullability",
+        "//absl/base:raw_logging_internal",
+        "//absl/base:tracing_internal",
+        "//absl/debugging:stacktrace",
+        "//absl/debugging:symbolize",
+        "//absl/meta:type_traits",
+        "//absl/strings:string_view",
+        "//absl/time:time"
+       ]
+      },
+      {
+       "name": "hdrs",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/synchronization:barrier.h",
+        "//absl/synchronization:blocking_counter.h",
+        "//absl/synchronization:internal/create_thread_identity.h",
+        "//absl/synchronization:internal/futex.h",
+        "//absl/synchronization:internal/futex_waiter.h",
+        "//absl/synchronization:internal/per_thread_sem.h",
+        "//absl/synchronization:internal/pthread_waiter.h",
+        "//absl/synchronization:internal/sem_waiter.h",
+        "//absl/synchronization:internal/stdcpp_waiter.h",
+        "//absl/synchronization:internal/waiter.h",
+        "//absl/synchronization:internal/waiter_base.h",
+        "//absl/synchronization:internal/win32_waiter.h",
+        "//absl/synchronization:mutex.h",
+        "//absl/synchronization:notification.h"
+       ]
+      },
+      {
+       "name": "srcs",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/synchronization:barrier.cc",
+        "//absl/synchronization:blocking_counter.cc",
+        "//absl/synchronization:internal/create_thread_identity.cc",
+        "//absl/synchronization:internal/futex_waiter.cc",
+        "//absl/synchronization:internal/per_thread_sem.cc",
+        "//absl/synchronization:internal/pthread_waiter.cc",
+        "//absl/synchronization:internal/sem_waiter.cc",
+        "//absl/synchronization:internal/stdcpp_waiter.cc",
+        "//absl/synchronization:internal/waiter_base.cc",
+        "//absl/synchronization:internal/win32_waiter.cc",
+        "//absl/synchronization:mutex.cc",
+        "//absl/synchronization:notification.cc"
+       ]
+      }
+     ]
+    }
+   },
+   "configuration": {
+    "checksum": "775ce58645613779c7c2bedbb4632d6b3c0b60a5e19f50ff28863673ece85183"
+   }
+  },
+  {
+   "target": {
+    "type": "RULE",
+    "rule": {
+     "name": "//absl/time/internal/cctz:time_zone",
+     "ruleClass": "cc_library",
+     "attribute": [
+      {
+       "name": "deps",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/time/internal/cctz:civil_time",
+        "//absl/base:config"
+       ]
+      },
+      {
+       "name": "hdrs",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/time/internal/cctz:include/cctz/time_zone.h",
+        "//absl/time/internal/cctz:include/cctz/zone_info_source.h"
+       ]
+      },
+      {
+       "name": "srcs",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/time/internal/cctz:src/time_zone_fixed.cc",
+        "//absl/time/internal/cctz:src/time_zone_fixed.h",
+        "//absl/time/internal/cctz:src/time_zone_format.cc",
+        "//absl/time/internal/cctz:src/time_zone_if.cc",
+        "//absl/time/internal/cctz:src/time_zone_if.h",
+        "//absl/time/internal/cctz:src/time_zone_impl.cc",
+        "//absl/time/internal/cctz:src/time_zone_impl.h",
+        "//absl/time/internal/cctz:src/time_zone_info.cc",
+        "//absl/time/internal/cctz:src/time_zone_info.h",
+        "//absl/time/internal/cctz:src/time_zone_libc.cc",
+        "//absl/time/internal/cctz:src/time_zone_libc.h",
+        "//absl/time/internal/cctz:src/time_zone_lookup.cc",
+        "//absl/time/internal/cctz:src/time_zone_posix.cc",
+        "//absl/time/internal/cctz:src/time_zone_posix.h",
+        "//absl/time/internal/cctz:src/tzfile.h",
+        "//absl/time/internal/cctz:src/zone_info_source.cc",
+        "//absl/time/internal/cctz:src/time_zone_name_win.cc",
+        "//absl/time/internal/cctz:src/time_zone_name_win.h"
+       ]
+      }
+     ]
+    }
+   },
+   "configuration": {
+    "checksum": "775ce58645613779c7c2bedbb4632d6b3c0b60a5e19f50ff28863673ece85183"
+   }
+  },
+  {
+   "target": {
+    "type": "RULE",
+    "rule": {
+     "name": "//absl/strings:strings",
+     "ruleClass": "cc_library",
+     "attribute": [
+      {
+       "name": "deps",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/strings:append_and_overwrite",
+        "//absl/strings:charset",
+        "//absl/strings:internal",
+        "//absl/strings:resize_and_overwrite",
+        "//absl/strings:string_view",
+        "//absl/algorithm:container",
+        "//absl/base:base",
+        "//absl/base:config",
+        "//absl/base:core_headers",
+        "//absl/base:endian",
+        "//absl/base:hardening",
+        "//absl/base:iterator_traits_internal",
+        "//absl/base:nullability",
+        "//absl/base:raw_logging_internal",
+        "//absl/base:throw_delegate",
+        "//absl/memory:memory",
+        "//absl/meta:type_traits",
+        "//absl/numeric:bits",
+        "//absl/numeric:int128",
+        "//absl/types:source_location"
+       ]
+      },
+      {
+       "name": "hdrs",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/strings:ascii.h",
+        "//absl/strings:charconv.h",
+        "//absl/strings:escaping.h",
+        "//absl/strings:has_absl_stringify.h",
+        "//absl/strings:internal/damerau_levenshtein_distance.h",
+        "//absl/strings:internal/string_constant.h",
+        "//absl/strings:match.h",
+        "//absl/strings:numbers.h",
+        "//absl/strings:str_cat.h",
+        "//absl/strings:str_join.h",
+        "//absl/strings:str_replace.h",
+        "//absl/strings:str_split.h",
+        "//absl/strings:string_view.h",
+        "//absl/strings:strip.h",
+        "//absl/strings:substitute.h"
+       ]
+      },
+      {
+       "name": "srcs",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/strings:ascii.cc",
+        "//absl/strings:charconv.cc",
+        "//absl/strings:escaping.cc",
+        "//absl/strings:internal/charconv_bigint.cc",
+        "//absl/strings:internal/charconv_bigint.h",
+        "//absl/strings:internal/charconv_parse.cc",
+        "//absl/strings:internal/charconv_parse.h",
+        "//absl/strings:internal/damerau_levenshtein_distance.cc",
+        "//absl/strings:internal/memutil.cc",
+        "//absl/strings:internal/memutil.h",
+        "//absl/strings:internal/str_join_internal.h",
+        "//absl/strings:internal/str_split_internal.h",
+        "//absl/strings:internal/stringify_sink.cc",
+        "//absl/strings:internal/stringify_sink.h",
+        "//absl/strings:match.cc",
+        "//absl/strings:numbers.cc",
+        "//absl/strings:str_cat.cc",
+        "//absl/strings:str_replace.cc",
+        "//absl/strings:str_split.cc",
+        "//absl/strings:substitute.cc"
+       ]
+      },
+      {
+       "name": "textual_hdrs",
+       "type": "LABEL_LIST",
+       "stringListValue": [
+        "//absl/strings:string_view.h"
+       ]
+      }
+     ]
+    }
+   },
+   "configuration": {
+    "checksum": "775ce58645613779c7c2bedbb4632d6b3c0b60a5e19f50ff28863673ece85183"
+   }
+  }
+ ],
+ "configurations": [
+  {
+   "id": 1,
+   "mnemonic": "x64_windows-fastbuild",
+   "platformName": "x64_windows",
+   "checksum": "775ce58645613779c7c2bedbb4632d6b3c0b60a5e19f50ff28863673ece85183"
+  }
+ ]
+}

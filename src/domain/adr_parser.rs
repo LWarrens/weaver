@@ -28,6 +28,8 @@ pub struct ParsedAdr {
     pub context: Option<String>,
     pub decision: Option<String>,
     pub consequences: Option<String>,
+    /// Text of a `Constraints` section.
+    pub constraints_section: Option<String>,
     /// ADR IDs this document explicitly supersedes.
     pub supersedes: Vec<String>,
     /// ADR ID this document is superseded by.
@@ -61,6 +63,8 @@ enum Section {
     Context,
     Decision,
     Consequences,
+    /// An explicit list of constraints.
+    Constraints,
     Links,
     Other,
 }
@@ -77,19 +81,23 @@ pub fn parse(source: &str, filename_stem: &str) -> ParsedAdr {
     let mut section = Section::Header;
     let mut text_buf = String::new();
     let mut heading_level = HeadingLevel::H1;
-    // Accumulate per-section text
-    let mut context_buf = String::new();
-    let mut decision_buf = String::new();
-    let mut consequences_buf = String::new();
-    let mut status_buf = String::new();
-    let mut links_buf = String::new();
+    let mut blocks: Vec<(Section, String)> = Vec::new();
+    // Blocks of a Constraints section, with whether each is a list item.
+    let mut constraint_blocks: Vec<(String, bool)> = Vec::new();
+    let mut list_depth = 0usize;
+    // Quoted code states nothing about the decision.
+    let mut in_code_block = false;
     let opts = Options::empty();
     let parser = Parser::new_ext(source, opts);
 
     for event in parser {
-        match event {
+        match &event {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Text(_) if in_code_block => {}
+
             Event::Start(Tag::Heading { level, .. }) => {
-                heading_level = level;
+                heading_level = *level;
                 text_buf.clear();
             }
 
@@ -108,81 +116,35 @@ pub fn parse(source: &str, filename_stem: &str) -> ParsedAdr {
                 }
             }
 
-            Event::Start(Tag::Paragraph) => {
+            // A block is a paragraph or a list item's own text, which ends where
+            // a nested list begins.
+            Event::Start(Tag::Paragraph | Tag::Item | Tag::List(_))
+            | Event::End(TagEnd::Paragraph | TagEnd::Item) => {
+                let block = text_buf.trim();
+                if !block.is_empty() {
+                    if section == Section::Constraints {
+                        constraint_blocks.push((block.to_string(), list_depth > 0));
+                    } else {
+                        blocks.push((section.clone(), block.to_string()));
+                    }
+                }
                 text_buf.clear();
-            }
-
-            Event::End(TagEnd::Paragraph) => {
-                let para = text_buf.trim().to_string();
-                text_buf.clear();
-
-                match section {
-                    Section::Status => {
-                        status_buf.push_str(&para);
-                        status_buf.push('\n');
-                    }
-                    Section::Context => {
-                        context_buf.push_str(&para);
-                        context_buf.push('\n');
-                    }
-                    Section::Decision => {
-                        decision_buf.push_str(&para);
-                        decision_buf.push('\n');
-                    }
-                    Section::Consequences => {
-                        consequences_buf.push_str(&para);
-                        consequences_buf.push('\n');
-                    }
-                    Section::Links => {
-                        links_buf.push_str(&para);
-                        links_buf.push('\n');
-                    }
-                    _ => {}
+                if matches!(event, Event::Start(Tag::List(_))) {
+                    list_depth += 1;
                 }
             }
 
-            Event::Start(Tag::Item) => {
-                text_buf.clear();
-            }
-
-            Event::End(TagEnd::Item) => {
-                let item = text_buf.trim().to_string();
-                text_buf.clear();
-
-                match section {
-                    Section::Status => {
-                        status_buf.push_str(&item);
-                        status_buf.push('\n');
-                    }
-                    Section::Context => {
-                        context_buf.push_str(&item);
-                        context_buf.push('\n');
-                    }
-                    Section::Decision => {
-                        decision_buf.push_str(&item);
-                        decision_buf.push('\n');
-                    }
-                    Section::Consequences => {
-                        consequences_buf.push_str(&item);
-                        consequences_buf.push('\n');
-                    }
-                    Section::Links => {
-                        links_buf.push_str(&item);
-                        links_buf.push('\n');
-                    }
-                    _ => {}
-                }
-            }
+            Event::End(TagEnd::List(_)) => list_depth = list_depth.saturating_sub(1),
 
             Event::Text(t) => {
-                text_buf.push_str(&t);
+                text_buf.push_str(t);
             }
 
             // Inline code spans: re-wrap with backticks so extract_file_mentions
             // can detect path-like tokens (e.g. `src/storage/db.rs`).
             Event::Code(t) => {
                 text_buf.push('`');
-                text_buf.push_str(&t);
+                text_buf.push_str(t);
                 text_buf.push('`');
             }
 
@@ -195,35 +157,68 @@ pub fn parse(source: &str, filename_stem: &str) -> ParsedAdr {
     }
 
     // Finalise sections
-    if !status_buf.is_empty() {
-        adr.status = extract_status(&status_buf);
-        if let Some(date) = extract_date_from_status(&status_buf) {
+    let in_section = |wanted: Section| -> Vec<&str> {
+        blocks
+            .iter()
+            .filter(|(s, _)| *s == wanted)
+            .map(|(_, block)| block.as_str())
+            .collect()
+    };
+
+    let status = in_section(Section::Status).join("\n");
+    if !status.is_empty() {
+        adr.status = extract_status(&status);
+        if let Some(date) = extract_date_from_status(&status) {
             adr.date = Some(date);
         }
-        extract_supersession_from_text(&status_buf, &mut adr);
+        extract_supersession_from_text(&status, &mut adr);
     }
 
-    if !context_buf.is_empty() {
-        adr.context = Some(context_buf.trim().to_string());
-        extract_file_mentions(&context_buf, &mut adr.file_mentions);
+    let context = in_section(Section::Context).join("\n");
+    if !context.is_empty() {
+        extract_file_mentions(&context, &mut adr.file_mentions);
+        adr.context = Some(context);
     }
-    if !decision_buf.is_empty() {
-        adr.decision = Some(decision_buf.trim().to_string());
-        extract_constraints_from_text(&decision_buf, 0.65, "Decision", &mut adr.constraints);
-        extract_file_mentions(&decision_buf, &mut adr.file_mentions);
+    for (section, name) in [
+        (Section::Decision, "Decision"),
+        (Section::Consequences, "Consequences"),
+    ] {
+        let found = in_section(section.clone());
+        if found.is_empty() {
+            continue;
+        }
+        for block in &found {
+            extract_constraints(block, name, &mut adr.constraints);
+        }
+        let text = found.join("\n");
+        extract_file_mentions(&text, &mut adr.file_mentions);
+        match section {
+            Section::Decision => adr.decision = Some(text),
+            _ => adr.consequences = Some(text),
+        }
     }
-    if !consequences_buf.is_empty() {
-        adr.consequences = Some(consequences_buf.trim().to_string());
-        extract_constraints_from_text(
-            &consequences_buf,
-            0.65,
-            "Consequences",
-            &mut adr.constraints,
-        );
-        extract_file_mentions(&consequences_buf, &mut adr.file_mentions);
+    if !constraint_blocks.is_empty() {
+        let blocks: Vec<&str> = constraint_blocks.iter().map(|(b, _)| b.as_str()).collect();
+        adr.constraints_section = Some(blocks.join("\n"));
     }
-    if !links_buf.is_empty() {
-        extract_supersession_from_text(&links_buf, &mut adr);
+    // Listed under "Constraints", an item is one by the author's statement; no
+    // wording heuristic applies. Prose there is filtered like other prose.
+    for (block, listed) in &constraint_blocks {
+        extract_file_mentions(block, &mut adr.file_mentions);
+        if *listed {
+            adr.constraints.push(ExtractedConstraint {
+                text: unwrap_lines(block),
+                confidence: 0.9,
+                section: "Constraints".to_string(),
+            });
+        } else {
+            extract_constraints(block, "Constraints", &mut adr.constraints);
+        }
+    }
+
+    let links = in_section(Section::Links).join("\n");
+    if !links.is_empty() {
+        extract_supersession_from_text(&links, &mut adr);
     }
 
     // Fallback ADR ID from filename if not found in title
@@ -251,6 +246,8 @@ fn classify_section(heading: &str) -> Section {
         || lower.starts_with("negative consequences")
     {
         Section::Consequences
+    } else if lower.starts_with("constraints") {
+        Section::Constraints
     } else if lower.starts_with("links") || lower.starts_with("related") {
         Section::Links
     } else {
@@ -273,13 +270,13 @@ fn classify_section(heading: &str) -> Section {
 fn split_adr_title(text: &str) -> (Option<String>, String) {
     // Pattern: "ADR-NNNN: ..." or "ADR NNNN: ..."
     if let Some(rest) = text.strip_prefix("ADR") {
-        let rest = rest.trim_start_matches(|c| c == '-' || c == ' ');
+        let rest = rest.trim_start_matches(['-', ' ']);
         // rest should start with digits
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             let after_digits = &rest[digits.len()..];
             let title = after_digits
-                .trim_start_matches(|c| c == ':' || c == '-' || c == ' ')
+                .trim_start_matches([':', '-', ' '])
                 .to_string();
             let n: u32 = digits.parse().unwrap_or(0);
             let id = format!("ADR-{:04}", n);
@@ -299,7 +296,7 @@ fn split_adr_title(text: &str) -> (Option<String>, String) {
     if digits.len() >= 3 {
         let after = &text[digits.len()..];
         let title = after
-            .trim_start_matches(|c| c == ':' || c == '.' || c == '-' || c == ' ')
+            .trim_start_matches([':', '.', '-', ' '])
             .to_string();
         let n: u32 = digits.parse().unwrap_or(0);
         let id = format!("ADR-{:04}", n);
@@ -314,6 +311,24 @@ fn split_adr_title(text: &str) -> (Option<String>, String) {
     }
 
     (None, text.to_string())
+}
+
+/// Canonical form of a user- or document-supplied ADR reference, matching the
+/// ids the parser stores: "ADR-0003", "adr 3", "0003" and "3" all become
+/// "ADR-0003". `None` when the reference carries no number.
+pub fn canonical_adr_id(reference: &str) -> Option<String> {
+    let s = reference.trim();
+    let rest = if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("adr")) {
+        s[3..].trim_start_matches(['-', ' '])
+    } else {
+        s
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() != rest.len() {
+        return None;
+    }
+    let n: u32 = digits.parse().ok()?;
+    Some(format!("ADR-{:04}", n))
 }
 
 /// Attempt to derive an ADR ID from a filename stem.
@@ -397,7 +412,7 @@ fn extract_date_from_status(text: &str) -> Option<String> {
         }) {
             let date = rest
                 .trim()
-                .trim_end_matches(|c: char| c == '.' || c == ',' || c == ';')
+                .trim_end_matches(['.', ',', ';'])
                 .to_string();
             if looks_like_date(&date) {
                 return Some(date);
@@ -456,7 +471,7 @@ fn extract_adr_ref(text: &str) -> Option<String> {
     let text = text.to_lowercase();
     if let Some(pos) = text.find("adr") {
         let after = &text[pos + 3..];
-        let after = after.trim_start_matches(|c: char| c == '-' || c == ' ' || c == '[');
+        let after = after.trim_start_matches(['-', ' ', '[']);
         let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             let n: u32 = digits.parse().ok()?;
@@ -517,15 +532,43 @@ fn looks_like_file_path(s: &str) -> bool {
 // Constraint extraction
 // ---------------------------------------------------------------------------
 
-/// Extract constraint statements from a block of text.
-///
-/// Heuristic: sentences or bullet points containing obligation keywords.
-fn extract_constraints_from_text(
-    text: &str,
-    confidence: f64,
-    section: &str,
-    out: &mut Vec<ExtractedConstraint>,
-) {
+/// A block's text with source line wrapping removed.
+fn unwrap_lines(block: &str) -> String {
+    block.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The sentences of a block. A sentence ends at `.`, `!` or `?` outside code
+/// spans when what follows starts a new one (an upper-case letter or a code
+/// span), so "e.g. this" and `a. b` stay whole.
+fn sentences(block: &str) -> Vec<String> {
+    let text = unwrap_lines(block);
+    let mut out = Vec::new();
+    let (mut start, mut in_code) = (0, false);
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == '`' {
+            in_code = !in_code;
+        }
+        if in_code || !matches!(c, '.' | '!' | '?') || !matches!(chars.peek(), Some((_, ' '))) {
+            continue;
+        }
+        let next = text[at + 2..].chars().next();
+        let abbreviation = ["e.g.", "i.e.", "vs.", "cf."]
+            .iter()
+            .any(|a| text[..=at].ends_with(a));
+        if !abbreviation && next.is_some_and(|n| n.is_uppercase() || n == '`') {
+            out.push(text[start..=at].to_string());
+            start = at + 2;
+        }
+    }
+    if start < text.len() {
+        out.push(text[start..].to_string());
+    }
+    out
+}
+
+/// Heuristic: the sentences of a block that contain obligation wording.
+fn extract_constraints(block: &str, section: &str, out: &mut Vec<ExtractedConstraint>) {
     const OBLIGATION_KEYWORDS: &[&str] = &[
         "must not",
         "must ",
@@ -540,16 +583,12 @@ fn extract_constraints_from_text(
         "may not",
     ];
 
-    for line in text.lines() {
-        let trimmed = line.trim().trim_start_matches(['-', '*', '•']).trim();
-        if trimmed.is_empty() || trimmed.len() < 10 {
-            continue;
-        }
-        let lower = trimmed.to_lowercase();
-        if OBLIGATION_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+    for sentence in sentences(block) {
+        let lower = sentence.to_lowercase();
+        if sentence.len() >= 10 && OBLIGATION_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
             out.push(ExtractedConstraint {
-                text: trimmed.to_string(),
-                confidence,
+                text: sentence,
+                confidence: 0.65,
                 section: section.to_string(),
             });
         }
@@ -622,5 +661,31 @@ Accepted. Supersedes ADR-0010. Superseded by ADR-0050.
         assert!(adr.status.is_none());
         assert!(adr.context.is_none());
         assert!(adr.decision.is_none());
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    #[test]
+    fn a_non_ascii_reference_is_rejected_not_a_panic() {
+        assert_eq!(super::canonical_adr_id("ab\u{e9}"), None);
+    }
+
+    #[test]
+    fn a_constraint_is_a_whole_sentence_however_the_source_is_wrapped() {
+        let src = "# ADR-0001: T\n\n## Status\n\nAccepted\n\n## Decision\n\nWe cache, e.g. `a.rs`. A refusal must name the\nanchors (`x`, `y`), never a generic\nerror. Reads are cheap.\n\n## Consequences\n\n- Writers must hold\n  the lock:\n  - Readers must not wait.\n";
+        let texts: Vec<String> = super::parse(src, "t")
+            .constraints
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "A refusal must name the anchors (`x`, `y`), never a generic error.",
+                "Writers must hold the lock:",
+                "Readers must not wait.",
+            ]
+        );
     }
 }

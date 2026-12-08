@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
+use crate::storage::sqlite::RetractionNote;
 use crate::storage::SqliteStore;
 
 // ---------------------------------------------------------------------------
@@ -81,67 +82,70 @@ pub async fn run(
         }
     }
 
+    let repo = store.find_repository(repo_path_str).await?;
+    let _writer = store.lock_repository(repo.id).await?;
+    if !store.entity_in_repo(repo.id, entity_type, entity_id).await? {
+        return Err(Error::InvalidInput {
+            field: "entity_id",
+            reason: format!("no {entity_type} '{entity_id}' in this repository"),
+        });
+    }
+
     let now = Utc::now().to_rfc3339();
     let mut warnings: Vec<String> = vec![];
 
-    let (decisions_closed, constraints_closed) = match entity_type {
-        "decision" => {
-            let (d, c) = store.retract_decision(entity_id, &now).await?;
-            if d == 0 {
-                warnings.push(format!(
-                    "decision '{}' was not found or was already retracted",
-                    params.entity_id
-                ));
-            }
-            (d, c)
+    // What is retracted, and the note that explains it, change together or not at all.
+    if entity_type == "decision" {
+        let supporting = store.episodes_supporting(entity_id).await?;
+        if !supporting.is_empty() {
+            warnings.push(format!(
+                "episode(s) {} state this too; their own decisions stand until retracted",
+                supporting.join(", ")
+            ));
         }
-        "constraint" => {
-            let c = store.retract_constraint(entity_id, &now).await?;
-            if c == 0 {
-                warnings.push(format!(
-                    "constraint '{}' was not found or was already retracted",
-                    params.entity_id
-                ));
-            }
-            (0, c)
-        }
-        "episode" => {
-            // Verify the episode exists in this repo before acting
-            let _ = store.upsert_repository(repo_path_str, None).await?;
-            let (d, c) = store.retract_episode_facts(entity_id, &now).await?;
-            if d == 0 && c == 0 {
-                warnings.push(format!(
-                    "episode '{}' had no active decisions or constraints to retract",
-                    params.entity_id
-                ));
-            }
-            (d, c)
-        }
-        _ => unreachable!(),
-    };
-
-    let retracted = decisions_closed > 0 || constraints_closed > 0;
-
-    // --- Optional correction note -------------------------------------------
-    let replacement_episode_id = if let Some(ref replacement_text) = params.replacement {
-        let episode_id = uuid::Uuid::new_v4();
-        let content = format!(
-            "Retraction correction for {} '{}': {}\n\nReason for retraction: {}",
-            entity_type, params.entity_id, replacement_text, params.reason
-        );
-        store
-            .insert_retraction_episode(
-                episode_id,
-                &content,
-                &params.entity_id,
+    }
+    let note_id = uuid::Uuid::new_v4();
+    let note_content = match params.replacement {
+        Some(ref replacement_text) => {
+            // Name what was retracted, so the note is found by the subject it corrects.
+            let subject = if entity_type == "decision" {
+                store.decision_label(&params.entity_id).await?
+            } else {
+                None
+            };
+            Some(format!(
+                "Retraction correction for {} '{}'{}: {}\n\nReason for retraction: {}",
                 entity_type,
-                &now,
-            )
-            .await?;
-        Some(episode_id.to_string())
-    } else {
-        None
+                params.entity_id,
+                subject.map(|s| format!(" ({s})")).unwrap_or_default(),
+                replacement_text,
+                params.reason
+            ))
+        }
+        None => None,
     };
+    let note = note_content.as_deref().map(|content| RetractionNote {
+        id: note_id,
+        repo_id: repo.id,
+        content,
+    });
+    let (decisions_closed, constraints_closed, other_closed) = store
+        .retract(entity_type, entity_id, &now, note.as_ref())
+        .await?;
+    match entity_type {
+        "decision" if decisions_closed == 0 => {
+            warnings.push(format!("decision '{entity_id}' was already retracted"))
+        }
+        "constraint" if constraints_closed == 0 => {
+            warnings.push(format!("constraint '{entity_id}' was already retracted"))
+        }
+        "episode" if decisions_closed == 0 && constraints_closed == 0 && other_closed == 0 => {
+            warnings.push(format!("episode '{entity_id}' had nothing open to retract"))
+        }
+        _ => {}
+    }
+    let retracted = decisions_closed > 0 || constraints_closed > 0 || other_closed > 0;
+    let replacement_episode_id = note.as_ref().map(|n| n.id.to_string());
 
     Ok(RetractResult {
         retracted,

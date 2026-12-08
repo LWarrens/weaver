@@ -10,7 +10,7 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 4173,
       proxy: {
-        '/mcp': {
+        '/admin/mcp': {
           target,
           changeOrigin: true,
         },

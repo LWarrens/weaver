@@ -1,0 +1,12 @@
+[
+ {"item": "N1 qualify never exclude", "question": "can the build integration exclude relationships it considers contradicted by the build", "phrases": ["never exclude", "never excludes", "qualify"]},
+ {"item": "N2 why absence is not evidence", "question": "why was excluding on build evidence a problem, which cases", "phrases": ["include!", "macro", "directory ownership"]},
+ {"item": "N3a rejected: exclusion where safe", "question": "should exclusion be kept for a unit observed on both sides", "phrases": ["observed on both sides", "both sides"]},
+ {"item": "N3b rejected: manifest epoch", "question": "judge relationships by a workspace-wide manifest epoch", "phrases": ["epoch"]},
+ {"item": "N3c rejected: generic provider", "question": "a generic build provider or evidence framework for several build systems", "phrases": ["provider", "evidence framework"]},
+ {"item": "N4 observations kept as made", "question": "is a compiler input dropped when its file changed or was deleted", "phrases": ["kept as made", "not dropped", "modification-time", "mtime"]},
+ {"item": "N5 bazel capture invariants", "question": "what does sync_bazel_capture close when a narrower capture is synced, and does it run bazel", "phrases": ["never run", "never runs", "never closes", "speaks only for"]},
+ {"item": "N6 no earlier topology", "question": "what is the build topology as of an earlier time", "phrases": ["no earlier topology", "keeps no earlier", "earlier time"]},
+ {"item": "N7 maintainer preferences", "question": "maintainer preferences about adapters, prototype, orchestration, check execution", "phrases": ["prototype", "orchestration", "adapters"]},
+ {"item": "N8 sandbox bazel caveat", "question": "bazel capture of abseil keep_going libpfm test count", "phrases": ["keep_going", "keep-going", "libpfm"]}
+]

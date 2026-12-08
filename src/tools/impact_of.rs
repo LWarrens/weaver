@@ -99,11 +99,11 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    let repo = store.find_repository(repo_path_str).await?;
 
     // Resolve root: try as adr document adr_id first, then as UUID
     let (root_entity_id, root_entity_type, root_title) = {
-        let adr_doc = store.find_adr_by_adr_id(repo.id, &params.adr_id).await?;
+        let adr_doc = store.find_current_adr_by_id(repo.id, &params.adr_id).await?;
         if let Some(doc) = adr_doc {
             (
                 doc.id.to_string(),

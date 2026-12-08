@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AdrDocument, AdrStatus, Constraint, ConstraintSummary, Decision, DecisionCodeLink,
-    DecisionSummary, EntityNode, LinkSource, LinkType, Repository, TemporalMode,
+    DecisionSummary, EntityNode, LinkSource, LinkType, Repository,
 };
 use crate::error::Error;
 
@@ -31,33 +31,60 @@ impl SqliteStore {
     // Commit ingestion
     // -----------------------------------------------------------------------
 
-    /// Insert a commit record. Returns true if inserted, false if already existed (idempotent).
-    pub async fn insert_commit(
+    /// Record a commit with the files it touched and the symbols it added or
+    /// removed, whole or not at all. Returns its id, or `None` if it was
+    /// already recorded.
+    pub async fn record_commit(
         &self,
         repo_id: Uuid,
-        sha: &str,
-        author: Option<&str>,
-        message: Option<&str>,
-        source_time: &str,
+        commit: &CommitRecord<'_>,
         ingested_at: &str,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<String>, Error> {
         let id = Uuid::new_v4().to_string();
-        let result = sqlx::query(
+        let mut tx = self.begin_write().await?;
+        let inserted = sqlx::query(
             r#"INSERT OR IGNORE INTO commits
                (id, repo_id, sha, author, message, source_time, ingested_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(&id)
         .bind(repo_id.to_string())
-        .bind(sha)
-        .bind(author)
-        .bind(message)
-        .bind(source_time)
+        .bind(commit.sha)
+        .bind(commit.author)
+        .bind(commit.message)
+        .bind(commit.source_time)
         .bind(ingested_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-
-        Ok(result.rows_affected() > 0)
+        if inserted.rows_affected() == 0 {
+            return Ok(None);
+        }
+        for path in commit.files {
+            sqlx::query(
+                r#"INSERT OR IGNORE INTO commit_files (id, commit_id, file_path, ingested_at) VALUES (?, ?, ?, ?)"#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&id)
+            .bind(path)
+            .bind(ingested_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for change in &commit.symbol_changes {
+            sqlx::query(
+                "INSERT OR IGNORE INTO commit_symbol_changes (commit_id, file_path, name, kind, change)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(change.file_path)
+            .bind(change.name)
+            .bind(change.kind)
+            .bind(change.change)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(id))
     }
 
     /// Fetch the UUID of an existing commit by repo + sha, if present.
@@ -173,60 +200,70 @@ impl SqliteStore {
     }
 
     /// Insert a decision–git link. `ref_type` is `commit` or `pr`; `ref_id` is the
-    /// UUID of the corresponding record. Ignores duplicates.
-    #[allow(clippy::too_many_arguments)]
+    /// UUID of the corresponding record. Belief starts at `ingested_at`; the
+    /// commit's or PR's own time lives on that record. One link per pair is
+    /// open: a stronger basis (a PR body gaining an explicit reference) closes
+    /// the weaker one. Returns whether a row was inserted.
     pub async fn insert_decision_git_link(
         &self,
         decision_id: &str,
         ref_type: &str,
         ref_id: &str,
         confidence: f64,
-        valid_from: &str,
         ingested_at: &str,
-        link_source: &str,
-    ) -> Result<(), Error> {
-        let id = Uuid::new_v4().to_string();
+    ) -> Result<bool, Error> {
+        let mut tx = self.begin_write().await?;
         sqlx::query(
-            r#"INSERT OR IGNORE INTO decision_git_links
-               (id, decision_id, ref_type, ref_id, link_source, confidence, valid_from, ingested_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+            "UPDATE decision_git_links SET valid_to = ?1
+             WHERE valid_to IS NULL AND decision_id = ?2 AND ref_type = ?3 AND ref_id = ?4
+               AND confidence < ?5",
         )
-        .bind(&id)
+        .bind(ingested_at)
         .bind(decision_id)
         .bind(ref_type)
         .bind(ref_id)
-        .bind(link_source)
         .bind(confidence)
-        .bind(valid_from)
-        .bind(ingested_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        let res = sqlx::query(
+            r#"INSERT OR IGNORE INTO decision_git_links
+               (id, decision_id, ref_type, ref_id, link_source, confidence, valid_from, ingested_at)
+               VALUES (?, ?, ?, ?, 'git_history', ?, ?, ?)"#,
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(decision_id)
+        .bind(ref_type)
+        .bind(ref_id)
+        .bind(confidence)
+        .bind(ingested_at)
+        .bind(ingested_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
     }
 
-    // -----------------------------------------------------------------------
-    /// Fetch symbol names and kinds for a given relative file path in a repo.
-    pub async fn fetch_symbols_for_file(
-        &self,
-        repo_id: Uuid,
-        file_path: &str,
-    ) -> Result<Vec<(String, String)>, Error> {
-        let rows = sqlx::query(
-            r#"SELECT s.name, s.kind
-               FROM symbols s
-               JOIN files f ON f.id = s.file_id
-               WHERE f.repo_id = ? AND f.path = ? AND s.valid_to IS NULL
-               ORDER BY s.line ASC"#,
+    /// Every ingested pull request of a repo as `(id, title and body)`, oldest first.
+    pub async fn list_pull_requests(&self, repo_id: Uuid) -> Result<Vec<(String, String)>, Error> {
+        Ok(sqlx::query_as(
+            "SELECT id, COALESCE(title, '') || char(10) || COALESCE(body, '') FROM pull_requests
+             WHERE repo_id = ? ORDER BY COALESCE(source_time, ingested_at), id",
         )
         .bind(repo_id.to_string())
-        .bind(file_path)
         .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.iter().map(|r| (r.get("name"), r.get("kind"))).collect())
+        .await?)
     }
 
-    // -----------------------------------------------------------------------
-    /// Insert a commit->file mapping. Ignores duplicates.
+    /// Every ingested commit of a repo as `(id, message)`, oldest first.
+    pub async fn list_commits(&self, repo_id: Uuid) -> Result<Vec<(String, Option<String>)>, Error> {
+        Ok(sqlx::query_as(
+            "SELECT id, message FROM commits WHERE repo_id = ? ORDER BY source_time",
+        )
+        .bind(repo_id.to_string())
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn insert_commit_file(
         &self,
         commit_id: &str,
@@ -332,10 +369,10 @@ impl SqliteStore {
 
         let decision_rows = sqlx::query(
             r#"SELECT d.id AS decision_id,
-                      COALESCE(ad.adr_id, 'lead') AS adr_key,
+                      COALESCE(ad.adr_id, 'episode') AS adr_key,
                       COALESCE(d.title, ad.title, e.source) AS title,
                       d.text AS text,
-                      CASE WHEN ad.id IS NOT NULL THEN 'decision' ELSE 'lead' END AS node_kind
+                      CASE WHEN ad.id IS NOT NULL THEN 'decision' ELSE 'episode_decision' END AS node_kind
                FROM decisions d
                LEFT JOIN adr_documents ad ON ad.id = d.adr_id
                LEFT JOIN episodes e ON e.id = d.episode_id
@@ -652,7 +689,7 @@ impl SqliteStore {
                       se.confidence AS confidence,
                       from_sym.name AS from_name, from_sym.kind AS from_kind, from_file.path AS from_file,
                       to_sym.name AS to_name, to_sym.kind AS to_kind, to_file.path AS to_file
-               FROM symbol_edges se
+               FROM resolved_symbol_edges se
                JOIN symbols from_sym ON from_sym.id = se.from_id
                JOIN files from_file ON from_file.id = from_sym.file_id
                LEFT JOIN symbols to_sym ON to_sym.id = se.to_id

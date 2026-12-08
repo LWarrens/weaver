@@ -18,14 +18,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct IngestStatusParams {
-    /// The job_id returned by ingest_symbols.
-    pub job_id: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SynthLeadStatusParams {
-    /// The job_id returned by synthesize_adr_leads.
+struct JobIdParams {
+    /// The job_id returned by the tool that started the job.
     pub job_id: String,
 }
 
@@ -34,26 +28,24 @@ use crate::tools::{
     check_consistency::CheckConsistencyParams,
     find_stale_decisions::FindStaleDecisionsParams,
     propose_links::ProposeLinksParams,
-    dedup_decisions::DedupDecisionsParams,
     retract::RetractParams,
     trace_symbol_history::TraceSymbolHistoryParams,
     architecture_query::ArchQueryParams,
     diff_architecture::DiffArchitectureParams,
     embed_all::EmbedAllParams,
-    explain_answer::ExplainAnswerParams,
     sync_incremental::SyncIncrementalParams,
     find_decisions::FindDecisionsForCodeParams,
     generate_adr_draft::GenerateAdrDraftParams, generate_adr_patch::GenerateAdrPatchParams,
     delete_repo::DeleteRepoParams,
-    get_architecture::GetArchitectureParams, get_graph_schema::GetGraphSchemaParams, list_repos::ListReposResult,
+    get_architecture::GetArchitectureParams, get_graph_schema::GetGraphSchemaParams,
     get_graph_snapshot::GetGraphSnapshotParams,
-    find_orphaned_code::FindOrphanedCodeParams,
-    synthesize_adr_leads::SynthesizeAdrLeadsParams,
+    decision_coverage::DecisionCoverageParams,
+    
     impact_of::ImpactOfParams,
     index_status::IndexStatusParams,
     ingest_symbols::IngestSymbolsParams, inspect_change::InspectChangeParams,
-    record_episode::RecordDecisionEpisodeParams, sync_adrs::SyncAdrsFromGitParams,
-    sync_commits::SyncCommitsFromGitParams,
+    record_episode::RecordObservationParams, sync_adrs::SyncAdrsFromGitParams,
+    sync_bazel_capture::SyncBazelCaptureParams, sync_build_graph::SyncBuildGraphParams, sync_commits::SyncCommitsFromGitParams,
     sync_prs::SyncPrsFromGitParams,
     trace_call_path::TraceCallPathParams,
     validate_adr::ValidateAdrParams,
@@ -83,56 +75,198 @@ impl ReloadHandle {
     }
 }
 
-/// Lightweight handle for a background ingest job.
-#[derive(Clone)]
-struct IngestJob {
-    total: Arc<std::sync::atomic::AtomicUsize>,
-    processed: Arc<std::sync::atomic::AtomicUsize>,
-    skipped: Arc<std::sync::atomic::AtomicUsize>,
-    communities: Arc<std::sync::atomic::AtomicUsize>,
-    done: Arc<std::sync::atomic::AtomicBool>,
-    failed: Arc<std::sync::atomic::AtomicBool>,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+/// A background job's observable state, as `job_status` returns it.
+#[derive(Debug, Clone, serde::Serialize)]
+struct JobState {
+    kind: &'static str,
+    /// `running`, `done`, `failed` or `cancelled`.
+    status: &'static str,
+    cancel_requested: bool,
+    /// The latest progress message, while running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<String>,
+    /// The tool's result, once `done` or `cancelled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
-/// Lightweight handle for a background synthesize_adr_leads job.
+/// A background job: its state and, if the job supports it, its cancel flag.
 #[derive(Clone)]
-struct SynthLeadJob {
-    done: Arc<std::sync::atomic::AtomicBool>,
-    result_json: Arc<std::sync::Mutex<Option<String>>>,
-    error: Arc<std::sync::Mutex<Option<String>>>,
+struct Job {
+    state: Arc<std::sync::Mutex<JobState>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
+
+/// Map a tool error to an MCP error: invalid input is the caller's to fix.
+fn tool_error(e: crate::error::Error) -> ErrorData {
+    match e {
+        crate::error::Error::InvalidInput { .. } => ErrorData::invalid_params(e.to_string(), None),
+        e => ErrorData::internal_error(e.to_string(), None),
+    }
+}
+
+/// Every tool answers with its result serialized as compact JSON text.
+fn json_result<T: serde::Serialize>(
+    result: Result<T, crate::error::Error>,
+) -> Result<CallToolResult, ErrorData> {
+    let value = result.map_err(tool_error)?;
+    let text = serde_json::to_string(&value)
+        .map_err(|e| ErrorData::internal_error(format!("cannot serialize result: {e}"), None))?;
+    Ok(CallToolResult::success(vec![Content::text(text)]))
+}
+
+/// Record a finished job's outcome.
+fn finish_job<T: serde::Serialize>(
+    state: &std::sync::Mutex<JobState>,
+    result: Result<T, crate::error::Error>,
+    cancelled: bool,
+) {
+    let mut st = state.lock().unwrap();
+    st.progress = None;
+    match result {
+        Ok(r) => {
+            st.status = if cancelled { "cancelled" } else { "done" };
+            st.result = serde_json::to_value(&r).ok();
+        }
+        Err(e) => {
+            st.status = "failed";
+            st.error = Some(e.to_string());
+        }
+    }
+}
+
+/// What a job-starting tool returns.
+fn job_started(job_id: &str, kind: &str) -> Result<CallToolResult, ErrorData> {
+    json_result::<serde_json::Value>(Ok(serde_json::json!({
+        "job_id": job_id,
+        "kind": kind,
+        "status": "running",
+    })))
+}
+
+/// A job's state as tools report it.
+fn job_view(job_id: &str, state: &JobState) -> serde_json::Value {
+    let mut v = serde_json::to_value(state).unwrap_or_default();
+    v["job_id"] = serde_json::Value::String(job_id.to_string());
+    v
+}
+
+/// Which tools a server offers. An agent working on a project needs a handful of them; the rest
+/// acquire data, investigate specially, author ADRs or administer the database, and are for
+/// people, scripts and the manager (docs/REFACTOR.md D53).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Surface {
+    /// The tools of ordinary engineering work: ask, orient on code, check a change, remember,
+    /// correct, keep the index current.
+    #[default]
+    Agent,
+    /// Every tool.
+    Full,
+}
+
+impl Surface {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agent" => Some(Surface::Agent),
+            "full" | "all" => Some(Surface::Full),
+            _ => None,
+        }
+    }
+}
+
+/// The tools of [`Surface::Agent`], in the order a session meets them.
+pub const AGENT_TOOLS: &[&str] = &[
+    "query",
+    "find_decisions_for_code",
+    "focused_file_brief",
+    "inspect_change_against_decisions",
+    "record_observation",
+    "retract",
+    "sync_incremental",
+];
+
+const AGENT_INSTRUCTIONS: &str = "Weaver remembers what this project's engineers learned and decided, tied to its code. Every tool takes `repo_path` (the absolute repository root). Ask: `query` finds decisions, constraints and recorded observations by topic. Before editing a file, `find_decisions_for_code` says what applies to it and `focused_file_brief` orients you (structure, callers, governing decisions). After a change, `inspect_change_against_decisions` lists the constraints that may bear on it; judging them is yours. Remember: `record_observation` takes plain text of what you learned, decided or measured; `retract` removes something recorded in error. `sync_incremental` brings the index up to date with the working tree. Results are JSON; read `warnings`: they say what is missing or out of date. Nothing here modifies the repository.";
+
+const FULL_INSTRUCTIONS: &str = "Every Weaver tool. Agents should use the smaller default surface (`/mcp`, or `--surface agent`): query, find_decisions_for_code, focused_file_brief, inspect_change_against_decisions, record_observation, retract, sync_incremental. This surface adds: ACQUIRE sync_adrs_from_git, ingest_symbols (background: job_status, cancel_job), sync_commits_from_git, sync_prs_from_git, sync_build_graph (Cargo), sync_bazel_capture, embed_all. INVESTIGATE trace_call_path, trace_symbol_history, impact_of, adr_lineage, diff_architecture, get_architecture, find_stale_decisions, check_consistency, decision_coverage, propose_links, verify_claims. AUTHOR generate_adr_draft, validate_adr, generate_adr_patch. ADMINISTER list_repos, index_status, delete_repo, get_graph_schema, get_graph_snapshot, verify_index_integrity, reload_daemon. Repository tools take `repo_path`; results are JSON. Require explicit human approval before applying any patch.";
 
 #[derive(Clone)]
 pub struct ArchServer {
     store: Arc<SqliteStore>,
+    surface: Surface,
     // Read by rmcp's generated tool handler.
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
     /// Set once when the MCP client sends `notifications/initialized`.
     peer: Arc<std::sync::OnceLock<rmcp::service::Peer<RoleServer>>>,
-    /// Active background ingest jobs, keyed by job ID.
-    jobs: Arc<std::sync::Mutex<std::collections::HashMap<String, IngestJob>>>,
-    /// Active background synthesize_adr_leads jobs, keyed by job ID.
-    synth_jobs: Arc<std::sync::Mutex<std::collections::HashMap<String, SynthLeadJob>>>,
+    /// Background jobs of this server process, keyed by job ID.
+    jobs: Arc<std::sync::Mutex<std::collections::HashMap<String, Job>>>,
     /// Present only in daemon mode; used by the `reload_daemon` tool.
     reload: Option<ReloadHandle>,
 }
 
 impl ArchServer {
-    pub fn new(store: SqliteStore) -> Self {
-        Self::with_reload(store, None)
+    pub fn new(store: SqliteStore, surface: Surface) -> Self {
+        Self::with_reload(store, None, surface)
     }
 
-    pub fn with_reload(store: SqliteStore, reload: Option<ReloadHandle>) -> Self {
+    pub fn with_reload(store: SqliteStore, reload: Option<ReloadHandle>, surface: Surface) -> Self {
+        let mut tool_router = Self::tool_router();
+        if surface == Surface::Agent {
+            for tool in tool_router.list_all() {
+                if !AGENT_TOOLS.contains(&&*tool.name) {
+                    tool_router.remove_route(&tool.name);
+                }
+            }
+        }
         ArchServer {
             store: Arc::new(store),
-            tool_router: Self::tool_router(),
+            surface,
+            tool_router,
             peer: Arc::new(std::sync::OnceLock::new()),
             jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            synth_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             reload,
         }
+    }
+}
+
+impl ArchServer {
+    /// What every read tool runs against: one state of the database for the
+    /// whole request (docs/REFACTOR.md D44).
+    async fn view(&self) -> Result<Arc<SqliteStore>, ErrorData> {
+        self.store.read_view().await.map_err(tool_error)
+    }
+
+    fn find_job(&self, job_id: &str) -> Result<Job, ErrorData> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| ErrorData::invalid_params(format!("no job with id {job_id}"), None))
+    }
+
+    /// Register a new running job and return its ID and state.
+    fn start_job(
+        &self,
+        kind: &'static str,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> (String, Arc<std::sync::Mutex<JobState>>) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let state = Arc::new(std::sync::Mutex::new(JobState {
+            kind,
+            status: "running",
+            cancel_requested: false,
+            progress: None,
+            result: None,
+            error: None,
+        }));
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Job { state: state.clone(), cancel });
+        (id, state)
     }
 }
 
@@ -154,13 +288,31 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<SyncAdrsFromGitParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::sync_adrs::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        json_result(crate::tools::sync_adrs::run(&self.store, params).await)
+    }
 
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+    /// Record the packages, dependencies and targets of the repository's Cargo
+    /// workspace, as `cargo metadata` reports them.
+    #[tool(
+        name = "sync_bazel_capture",
+        description = "Record a captured Bazel query: targets, what each is made of and depends on (`bazel query ... --output=streamed_jsonproto`), and optionally the same under one configuration with its identity (`bazel cquery ... --output=jsonproto`). Weaver never runs Bazel; pass the paths of the captured outputs. Labels are kept as Bazel states them. Later inspection names the targets that contain a changed file and the test targets that depend on them."
+    )]
+    async fn sync_bazel_capture(
+        &self,
+        Parameters(params): Parameters<SyncBazelCaptureParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        json_result(crate::tools::sync_bazel_capture::run(&self.store, params).await)
+    }
+
+    #[tool(
+        name = "sync_build_graph",
+        description = "Record the repository's Cargo workspace from `cargo metadata`: packages, the dependencies between them, their targets, and the files past builds read. Later inspection then names the packages and tests a change reaches; a symbol relationship across packages with no declared dependency is marked, and not followed once compilers were observed on both files. Runs `cargo` in the repository, offline; call it for repositories you would build."
+    )]
+    async fn sync_build_graph(
+        &self,
+        Parameters(params): Parameters<SyncBuildGraphParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        json_result(crate::tools::sync_build_graph::run(&self.store, params).await)
     }
 
     /// Walk git commits on a branch and ingest them into architectural memory.
@@ -173,13 +325,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<SyncCommitsFromGitParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::sync_commits::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::sync_commits::run(&self.store, params).await)
     }
 
     /// Derive pull requests from git merge/squash history and ingest them.
@@ -193,13 +339,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<SyncPrsFromGitParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::sync_prs::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::sync_prs::run(&self.store, params).await)
     }
 
     /// Resolve a file path to the decisions and constraints that govern it.
@@ -213,18 +353,12 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<FindDecisionsForCodeParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::find_decisions::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::find_decisions::run(&self.view().await?, params).await)
     }
 
     /// Ingest source-file symbols (Phase 2). Uses tree-sitter to extract symbols and stores
     /// them. Runs in the background — returns a job_id immediately. Progress notifications
-    /// are sent as MCP log messages. Use `ingest_symbols_status` to check completion.
+    /// are sent as MCP log messages. Use `job_status` to check completion.
     /// Pass `force: true` to re-index all files regardless of whether their content changed.
     #[tool(
         name = "ingest_symbols",
@@ -234,30 +368,17 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<IngestSymbolsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let job_id = uuid::Uuid::new_v4().to_string();
-        let job = IngestJob {
-            total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            processed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            skipped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            communities: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (job_id, state) = self.start_job("ingest_symbols", Some(cancel.clone()));
 
-        self.jobs
-            .lock()
-            .unwrap()
-            .insert(job_id.clone(), job.clone());
-
-        // Channel: ingest task → logger task
+        // Progress messages go to the MCP client as log notifications and
+        // into the job's state.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let peer_opt = self.peer.get().cloned();
-
-        // Logger task: reads progress messages and forwards them to the MCP client as
-        // log-level notifications. Runs until the sender is dropped (ingest completes).
+        let progress_state = state.clone();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
+                progress_state.lock().unwrap().progress = Some(msg.clone());
                 if let Some(ref peer) = peer_opt {
                     let _ = peer
                         .notify_logging_message(LoggingMessageNotificationParam::new(
@@ -270,168 +391,95 @@ impl ArchServer {
         });
 
         let store = self.store.clone();
-        let job_done = job.done.clone();
-        let job_failed = job.failed.clone();
-        let job_total = job.total.clone();
-        let job_processed = job.processed.clone();
-        let job_skipped = job.skipped.clone();
-        let job_communities = job.communities.clone();
-        let job_cancel = job.cancelled.clone();
-        let jid = job_id.clone();
-
-        // Ingest task: does the actual work, reports progress via channel.
         tokio::spawn(async move {
-            match crate::tools::ingest_symbols::run(&store, params, Some(tx), Some(job_cancel)).await {
-                Ok(resp) => {
-                    tracing::info!(job_id = %jid, answer = ?resp.response.answer, "ingest_symbols completed");
-                    job_total.store(resp.files_total, std::sync::atomic::Ordering::Relaxed);
-                    job_processed.store(resp.files_processed, std::sync::atomic::Ordering::Relaxed);
-                    job_skipped.store(resp.files_unchanged, std::sync::atomic::Ordering::Relaxed);
-                    job_communities.store(resp.communities_detected, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(e) => {
-                    tracing::error!(job_id = %jid, error = %e, "ingest_symbols failed");
-                    job_failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+            let result =
+                crate::tools::ingest_symbols::run(&store, params, Some(tx), Some(cancel)).await;
+            if let Err(ref e) = result {
+                tracing::error!(error = %e, "ingest_symbols failed");
             }
-            job_done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let cancelled = result.as_ref().map(|r| r.cancelled).unwrap_or(false);
+            finish_job(&state, result, cancelled);
         });
 
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "Indexing started (job_id: {}). Progress will appear as log messages. \
-             Call ingest_symbols_status with this job_id to check completion.",
-            job_id
-        ))]))
+        job_started(&job_id, "ingest_symbols")
     }
 
-    /// Check the status of a background ingest_symbols job.
+    /// The state of a background job started by `ingest_symbols`.
     #[tool(
-        name = "ingest_symbols_status",
-        description = "Check whether a background ingest_symbols job has completed."
+        name = "job_status",
+        description = "State of a background job (ingest_symbols): status running|done|failed|cancelled, latest progress, and the tool's result when finished."
     )]
-    async fn ingest_symbols_status(
+    async fn job_status(
         &self,
-        Parameters(params): Parameters<IngestStatusParams>,
+        Parameters(params): Parameters<JobIdParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let jobs = self.jobs.lock().unwrap();
-        match jobs.get(&params.job_id) {
-            None => Ok(CallToolResult::success(vec![Content::text(format!(
-                "No job found with id '{}'.",
-                params.job_id
-            ))])),
-            Some(job) => {
-                let done = job.done.load(std::sync::atomic::Ordering::Relaxed);
-                let failed = job.failed.load(std::sync::atomic::Ordering::Relaxed);
-                let cancelled = job.cancelled.load(std::sync::atomic::Ordering::Relaxed);
-                let total = job.total.load(std::sync::atomic::Ordering::Relaxed);
-                let processed = job.processed.load(std::sync::atomic::Ordering::Relaxed);
-                let skipped = job.skipped.load(std::sync::atomic::Ordering::Relaxed);
-                let communities = job.communities.load(std::sync::atomic::Ordering::Relaxed);
-                let status = if cancelled {
-                    "cancelled"
-                } else if failed {
-                    "failed"
-                } else if done {
-                    "done"
-                } else {
-                    "running"
-                };
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "job_id={} status={} total={} processed={} skipped={} communities={}",
-                    params.job_id, status, total, processed, skipped, communities
-                ))]))
-            }
-        }
+        let job = self.find_job(&params.job_id)?;
+        let state = job.state.lock().unwrap().clone();
+        json_result::<serde_json::Value>(Ok(job_view(&params.job_id, &state)))
     }
 
-    /// Cancel a running background ingest_symbols job.
+    /// Request cancellation of a running background job.
     #[tool(
-        name = "cancel_ingest",
-        description = "Cancel a running background ingest_symbols job. The job stops cleanly after the current file finishes."
+        name = "cancel_job",
+        description = "Request cancellation of a running background job. ingest_symbols stops after the current file; job_status then reports `cancelled`."
     )]
-    async fn cancel_ingest(
+    async fn cancel_job(
         &self,
-        Parameters(params): Parameters<IngestStatusParams>,
+        Parameters(params): Parameters<JobIdParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let jobs = self.jobs.lock().unwrap();
-        match jobs.get(&params.job_id) {
-            None => Ok(CallToolResult::success(vec![Content::text(format!(
-                "No job found with id '{}'.",
-                params.job_id
-            ))])),
-            Some(job) => {
-                let already_done = job.done.load(std::sync::atomic::Ordering::Relaxed);
-                if already_done {
-                    return Ok(CallToolResult::success(vec![Content::text(format!(
-                        "job_id={} status=done — job already completed, nothing to cancel.",
-                        params.job_id
-                    ))]));
-                }
-                job.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "job_id={} status=cancelling — will stop after the current file.",
-                    params.job_id
-                ))]))
+        let job = self.find_job(&params.job_id)?;
+        let Some(cancel) = job.cancel.as_ref() else {
+            return Err(ErrorData::invalid_params(
+                format!("job {} cannot be cancelled", params.job_id),
+                None,
+            ));
+        };
+        let view = {
+            let mut state = job.state.lock().unwrap();
+            if state.status == "running" {
+                cancel.store(true, Ordering::Relaxed);
+                state.cancel_requested = true;
             }
-        }
+            job_view(&params.job_id, &state)
+        };
+        json_result::<serde_json::Value>(Ok(view))
     }
 
-    /// Inspect a set of changed files and symbols against active architectural decisions.
-    /// Returns possible constraint violations with confidence scores.
+    /// Lists constraints that may bear on a change, each with why.
     #[tool(
         name = "inspect_change_against_decisions",
-        description = "Inspect changed files or symbols against architectural decisions and surface constraint violations."
+        description = "Constraints of current decisions that may bear on changed files or symbols, each with its basis (names a changed file, names a caller, or only shares words) and decision status. The change itself is not analysed: judge violations yourself."
     )]
     async fn inspect_change_against_decisions(
         &self,
         Parameters(params): Parameters<InspectChangeParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::inspect_change::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::inspect_change::run(&self.view().await?, params).await)
     }
 
-    /// Record an architectural decision episode from a discussion, PR comment,
-    /// or meeting note. Uses the configured LLM provider to extract structured
-    /// facts (decisions + constraints) from free-form text.
+    /// Record something learned, observed, decided or measured, as plain text.
     #[tool(
-        name = "record_decision_episode",
-        description = "Record an architectural event or decision discussion as an episode. Extracts structured decisions and constraints from free-form text via LLM."
+        name = "record_observation",
+        description = "Record what you learned, observed, decided or measured as plain text, so a later session can find it with `query`. Stored as written with its source and time; nothing is extracted or interpreted. Add `decisions` only for statements that should be linked to files and verified."
     )]
-    async fn record_decision_episode(
+    async fn record_observation(
         &self,
-        Parameters(params): Parameters<RecordDecisionEpisodeParams>,
+        Parameters(params): Parameters<RecordObservationParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::record_episode::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::record_episode::run(&self.store, params).await)
     }
 
     /// Query architectural decisions and constraints by keyword or topic.
     /// Returns matching decisions with their constraints.
     #[tool(
         name = "query",
-        description = "Search architectural decisions and constraints by keyword or topic."
+        description = "Search architectural decisions and constraints by keyword or topic. Set explain=true to also get each candidate's keyword, semantic and graph rank."
     )]
     async fn architecture_query(
         &self,
         Parameters(params): Parameters<ArchQueryParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::architecture_query::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::architecture_query::run(&self.view().await?, params).await)
     }
 
     /// Generate a Markdown ADR draft with sequential ID, template sections, and
@@ -444,13 +492,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<GenerateAdrDraftParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::generate_adr_draft::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::generate_adr_draft::run(&self.view().await?, params).await)
     }
 
     /// Produce a git-ready patch for a new or updated ADR.
@@ -462,13 +504,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<GenerateAdrPatchParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::generate_adr_patch::run(params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::generate_adr_patch::run(params).await)
     }
 
     /// Return the concrete SQLite graph schema exposed by the current server.
@@ -480,13 +516,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<GetGraphSchemaParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::get_graph_schema::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::get_graph_schema::run(&self.view().await?, params).await)
     }
 
     /// Return all repositories currently stored in the architectural memory database.
@@ -497,31 +527,19 @@ impl ArchServer {
     async fn list_repos(
         &self,
     ) -> Result<CallToolResult, ErrorData> {
-        let result: ListReposResult = crate::tools::list_repos::run(&self.store)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::list_repos::run(&self.view().await?).await)
     }
 
     /// Permanently delete a repository and all its associated data from the database.
     #[tool(
         name = "delete_repo",
-        description = "Permanently delete a repository and all associated architectural data (symbols, decisions, commits, ADRs) from the database. This action is irreversible."
+        description = "Permanently delete everything stored for a repository. Irreversible. Indexes can be rebuilt by syncing again; recorded episodes cannot, so deleting a repository that has any requires include_episodes: true. Set it only with explicit human approval."
     )]
     async fn delete_repo(
         &self,
         Parameters(params): Parameters<DeleteRepoParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::delete_repo::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::delete_repo::run(&self.store, params).await)
     }
 
     /// Return a node/edge snapshot for interactive graph inspection.
@@ -533,13 +551,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<GetGraphSnapshotParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::get_graph_snapshot::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::get_graph_snapshot::run(&self.view().await?, params).await)
     }
 
     /// Return a high-level summary of currently ingested architectural memory for a repo.
@@ -551,13 +563,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<GetArchitectureParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::get_architecture::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::get_architecture::run(&self.view().await?, params).await)
     }
 
     /// Traverse the call graph (symbol_edges) to answer who calls a symbol
@@ -570,13 +576,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<TraceCallPathParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::trace_call_path::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::trace_call_path::run(&self.view().await?, params).await)
     }
 
     /// BFS traversal of temporal_edges to determine what a decision impacts.
@@ -588,32 +588,20 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<ImpactOfParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::impact_of::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let value = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-        let content = Content::json(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![content]))
+        json_result(crate::tools::impact_of::run(&self.view().await?, params).await)
     }
 
-    /// Backfill vector embeddings for all decisions, constraints, episodes, commits, and symbols
-    /// that do not yet have an embedding. Requires an embedding provider to be configured via
+    /// Backfill vector embeddings for decisions and commits that do not yet have one. Requires an embedding provider to be configured via
     /// WEAVER_EMBEDDING_PROVIDER (or --embedding-provider).
     #[tool(
         name = "embed_all",
-        description = "Backfill vector embeddings for all unembedded decisions, constraints, episodes, commits, and symbols in a repository."
+        description = "Backfill vector embeddings for decisions and commits that lack one (the vectors semantic retrieval reads)."
     )]
     async fn embed_all(
         &self,
         Parameters(params): Parameters<EmbedAllParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::embed_all::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::embed_all::run(&self.store, params).await)
     }
 
     /// Show indexing freshness, entity counts, and embedding coverage for a repository.
@@ -625,116 +613,19 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<IndexStatusParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::index_status::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::index_status::run(&self.view().await?, params).await)
     }
 
-    /// Identify files and symbols that lack governing architectural decisions or constraints.
+    /// How much of the indexed code recorded decisions name.
     #[tool(
-        name = "find_orphaned_code",
-        description = "Find files and symbols with no linked ADRs, decisions, or constraints. Surfaces architectural dark matter."
+        name = "decision_coverage",
+        description = "Files per directory that current decisions name, and files they do not. An unnamed file is not a defect and needs no ADR."
     )]
-    async fn find_orphaned_code(
+    async fn decision_coverage(
         &self,
-        Parameters(params): Parameters<FindOrphanedCodeParams>,
+        Parameters(params): Parameters<DecisionCoverageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::find_orphaned_code::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
-    }
-
-    /// Record observed architectural patterns for orphaned files/symbols using an LLM.
-    /// Runs in the background — returns a job_id immediately. Poll with
-    /// `synthesize_adr_leads_status` to retrieve results when done.
-    #[tool(
-        name = "synthesize_adr_leads",
-        description = "Observe and record undocumented architectural patterns for files lacking explicit decisions. Runs in the background and returns a job_id immediately. Poll synthesize_adr_leads_status for results."
-    )]
-    async fn synthesize_adr_leads(
-        &self,
-        Parameters(params): Parameters<SynthesizeAdrLeadsParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let job_id = uuid::Uuid::new_v4().to_string();
-        let job = SynthLeadJob {
-            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            result_json: Arc::new(std::sync::Mutex::new(None)),
-            error: Arc::new(std::sync::Mutex::new(None)),
-        };
-        self.synth_jobs.lock().unwrap().insert(job_id.clone(), job.clone());
-
-        let store = self.store.clone();
-        let done = job.done.clone();
-        let result_slot = job.result_json.clone();
-        let error_slot = job.error.clone();
-        let jid = job_id.clone();
-
-        tokio::spawn(async move {
-            match crate::tools::synthesize_adr_leads::run(&store, params).await {
-                Ok(result) => {
-                    let json = serde_json::to_string_pretty(&result)
-                        .unwrap_or_else(|_| "{}".to_string());
-                    *result_slot.lock().unwrap() = Some(json);
-                    tracing::info!(job_id = %jid, "synthesize_adr_leads completed");
-                }
-                Err(e) => {
-                    tracing::error!(job_id = %jid, error = %e, "synthesize_adr_leads failed");
-                    *error_slot.lock().unwrap() = Some(e.to_string());
-                }
-            }
-            done.store(true, std::sync::atomic::Ordering::Relaxed);
-        });
-
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "Synthesis started (job_id: {}). Call synthesize_adr_leads_status with this job_id to poll for results.",
-            job_id
-        ))]))
-    }
-
-    /// Poll the result of a background synthesize_adr_leads job.
-    #[tool(
-        name = "synthesize_adr_leads_status",
-        description = "Poll the result of a background synthesize_adr_leads job. Returns leads JSON when done, or status=running while in progress."
-    )]
-    async fn synthesize_adr_leads_status(
-        &self,
-        Parameters(params): Parameters<SynthLeadStatusParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let jobs = self.synth_jobs.lock().unwrap();
-        match jobs.get(&params.job_id) {
-            None => Ok(CallToolResult::success(vec![Content::text(format!(
-                "No synthesis job found with id '{}'.",
-                params.job_id
-            ))])),
-            Some(job) => {
-                let done = job.done.load(std::sync::atomic::Ordering::Relaxed);
-                if !done {
-                    return Ok(CallToolResult::success(vec![Content::text(format!(
-                        "job_id={} status=running",
-                        params.job_id
-                    ))]));
-                }
-                if let Some(err) = job.error.lock().unwrap().as_deref() {
-                    return Ok(CallToolResult::success(vec![Content::text(format!(
-                        "job_id={} status=error error={}",
-                        params.job_id, err
-                    ))]));
-                }
-                if let Some(json) = job.result_json.lock().unwrap().as_deref() {
-                    return Ok(CallToolResult::success(vec![Content::text(json.to_string())]));
-                }
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "job_id={} status=unknown",
-                    params.job_id
-                ))]))
-            }
-        }
+        json_result(crate::tools::decision_coverage::run(&self.view().await?, params).await)
     }
 
     /// Validate an ADR file for structural completeness, duplicate IDs, and supersession consistency.
@@ -746,12 +637,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<ValidateAdrParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::validate_adr::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::validate_adr::run(&self.view().await?, params).await)
     }
 
     /// Detect and explain conflicts across ADRs and decisions.
@@ -763,12 +649,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<CheckConsistencyParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::check_consistency::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::check_consistency::run(&self.view().await?, params).await)
     }
 
     /// Query the ADR supersession chain for a given ADR ID.
@@ -780,12 +661,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<AdrLineageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::adr_lineage::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::adr_lineage::run(&self.view().await?, params).await)
     }
 
     /// Show which decisions, constraints, and ADRs were added or removed between
@@ -798,50 +674,20 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<DiffArchitectureParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::diff_architecture::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::diff_architecture::run(&self.view().await?, params).await)
     }
 
-    /// Re-run a query with full retrieval provenance: which terms matched, which
-    /// decisions were found via keyword vs. semantic vs. graph expansion, and how
-    /// they were ranked by Reciprocal Rank Fusion.
-    #[tool(
-        name = "explain_answer",
-        description = "Re-run a query with full provenance: keyword matches, semantic similarities, graph expansion steps, and RRF ranking scores."
-    )]
-    async fn explain_answer(
-        &self,
-        Parameters(params): Parameters<ExplainAnswerParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::explain_answer::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
-    }
-
-    /// Re-index only the files that changed since a given commit or timestamp,
-    /// skipping unchanged ADRs and source files. Faster than a full sync for
-    /// incremental CI runs or post-commit hooks.
+    /// Bring the ADR and symbol lanes up to date with the working tree, writing
+    /// only what changed.
     #[tool(
         name = "sync_incremental",
-        description = "Re-index only files changed since a given git ref or timestamp. Faster than a full sync for CI hooks or post-commit runs."
+        description = "Bring ADRs and symbols up to date with the working tree, writing only what changed (edits, reverts, checkouts). Use after changing files, in CI or post-commit hooks."
     )]
     async fn sync_incremental(
         &self,
         Parameters(params): Parameters<SyncIncrementalParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::sync_incremental::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::sync_incremental::run(&self.store, params).await)
     }
 
     /// Soft-delete a hallucinated or incorrect LLM-extracted fact (decision,
@@ -856,30 +702,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<RetractParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::retract::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
-    }
-
-    /// Fold duplicate episode-sourced decisions into the decision they repeat,
-    /// after the fact. Dry run by default; matching uses stored embeddings only.
-    #[tool(
-        name = "dedup_decisions",
-        description = "Find and merge duplicate episode-sourced decisions that predate ingest-time dedup. Dry run by default (dry_run=false applies). Matches by normalized text or stored-embedding similarity; makes no provider calls. Soft-closes the duplicate and moves its constraints and links to the survivor."
-    )]
-    async fn dedup_decisions(
-        &self,
-        Parameters(params): Parameters<DedupDecisionsParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::dedup_decisions::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::retract::run(&self.store, params).await)
     }
 
     /// Suggest candidate links between a target ADR or decision and related
@@ -893,12 +716,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<ProposeLinksParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::propose_links::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::propose_links::run(&self.view().await?, params).await)
     }
 
     /// Detect accepted architectural decisions that may no longer align with
@@ -912,12 +730,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<FindStaleDecisionsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::find_stale_decisions::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::find_stale_decisions::run(&self.view().await?, params).await)
     }
 
     /// Trace the temporal history of a symbol, file, or route across commits,
@@ -931,12 +744,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<TraceSymbolHistoryParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::trace_symbol_history::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::trace_symbol_history::run(&self.view().await?, params).await)
     }
 
     /// Drain in-flight MCP sessions, re-create the server, and re-bind the port —
@@ -948,14 +756,15 @@ impl ArchServer {
     )]
     async fn reload_daemon(&self) -> Result<CallToolResult, ErrorData> {
         match &self.reload {
-            None => Ok(CallToolResult::success(vec![Content::text(
+            None => Err(ErrorData::invalid_params(
                 "reload_daemon is only available in --daemon mode",
-            )])),
+                None,
+            )),
             Some(handle) => {
                 handle.trigger();
-                Ok(CallToolResult::success(vec![Content::text(
-                    "reload triggered — draining current sessions and restarting",
-                )]))
+                json_result::<serde_json::Value>(Ok(serde_json::json!({
+                    "status": "reloading",
+                })))
             }
         }
     }
@@ -972,12 +781,7 @@ impl ArchServer {
         &self,
         Parameters(params): Parameters<FileBriefParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::focused_file_brief::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::focused_file_brief::run(&self.view().await?, params).await)
     }
 
     /// Full evidence detail for the claims of an ADR, decision, or file: every
@@ -987,18 +791,13 @@ impl ArchServer {
     /// inline `freshness` manifest on retrieval responses.
     #[tool(
         name = "verify_claims",
-        description = "Verify the evidence anchors behind an ADR, decision, or file. Returns per-anchor freshness, per-claim disposition (unaffected/affected/unprovable), and completeness. Provide one of adr_id, decision_id, file, symbol."
+        description = "Verify the evidence anchors behind an ADR, decision, or file. Returns per-anchor freshness, per-claim disposition (unaffected/affected/unprovable), and completeness. unaffected means the cited sources are unchanged, not that code complies with the claim. Provide one of adr_id, decision_id, file, symbol."
     )]
     async fn verify_claims(
         &self,
         Parameters(params): Parameters<VerifyClaimsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::verify_claims::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::verify_claims::run(&self.view().await?, params).await)
     }
 
     /// Offline integrity oracle: rebuild the ADR index lane from scratch in a
@@ -1014,12 +813,7 @@ impl ArchServer {
             crate::tools::verify_index_integrity::VerifyIndexIntegrityParams,
         >,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = crate::tools::verify_index_integrity::run(&self.store, params)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        json_result(crate::tools::verify_index_integrity::run(&self.view().await?, params).await)
     }
 }
 
@@ -1027,7 +821,7 @@ impl ArchServer {
 // ServerHandler
 // ---------------------------------------------------------------------------
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for ArchServer {
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         // Capture the peer so tool handlers can send log notifications.
@@ -1040,22 +834,9 @@ impl ServerHandler for ArchServer {
                 "weaver",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(
-                String::from("")
-                    + "architectural informant. "
-                    + "ORIENT: index_status(repo) → get_architecture(repo) → get_graph_schema; "
-                    + "INGEST: sync_adrs_from_git → ingest_symbols (background, poll ingest_symbols_status) → sync_commits_from_git → sync_prs_from_git → embed_all; "
-                    + "sync_incremental for incremental CI runs; "
-                    + "QUERY: query(text) keyword+semantic search; find_decisions_for_code(file/symbol) governance lookup; explain_answer for retrieval provenance; "
-                    + "ANALYSE: inspect_change_against_decisions(files) constraint check; impact_of(decision_id) BFS impact; trace_call_path(from,to) call graph; "
-                    + "trace_symbol_history(symbol) temporal timeline; diff_architecture(repo,ref1,ref2) snapshot diff; "
-                    + "find_stale_decisions(repo,since) drift detection; find_orphaned_code(repo) dark matter; propose_links(adr_id) candidate relationships; "
-                    + "AUTHOR: generate_adr_draft → validate_adr → generate_adr_patch; adr_lineage(adr_id) supersession chain; "
-                    + "synthesize_adr_leads after find_orphaned_code for undocumented patterns; "
-                    + "CORRECT: retract(entity_type,entity_id) soft-delete incorrect facts; record_decision_episode for discussion/PR/meeting provenance; "
-                    + "UTILITY: focused_file_brief(file|symbol) compact cross-reference brief; list_repos / delete_repo / reload_daemon; "
-                    + "always attach explain_answer provenance; require explicit human approval before applying any patch or schema change. "
-,
-            )
+            .with_instructions(match self.surface {
+                Surface::Agent => AGENT_INSTRUCTIONS,
+                Surface::Full => FULL_INSTRUCTIONS,
+            })
     }
 }

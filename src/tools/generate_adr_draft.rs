@@ -71,15 +71,22 @@ pub async fn run(
         reason: "path contains non-UTF-8 characters".to_string(),
     })?;
 
-    let repo = store.upsert_repository(repo_path_str, None).await?;
+    // A repository with no index yet drafts its first ADR.
+    let repo = store.lookup_repository(repo_path_str).await?;
 
-    // --- Derive next ADR number ---------------------------------------------
-    let n = store.next_adr_number(repo.id).await?;
+    let repo_id = repo.map(|r| r.id);
+    let n = match repo_id {
+        Some(id) => store.next_adr_number(id).await?,
+        None => 1,
+    };
     let id = format!("ADR-{:04}", n);
 
     // --- Find related decisions from existing ADRs --------------------------
     let warnings: Vec<String> = vec![];
-    let related = store.search_decisions(repo.id, &params.title, None).await?;
+    let related = match repo_id {
+        Some(r) => store.search_decisions(r, &params.title, None).await?,
+        None => vec![],
+    };
     let related_ids: Vec<String> = related.into_iter().take(5).map(|d| d.adr_id).collect();
 
     // --- Render Markdown template -------------------------------------------

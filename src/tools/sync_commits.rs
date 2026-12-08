@@ -7,80 +7,75 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapters::registry::{extract_symbols_for_extension, has_extractor_for_extension};
 use crate::adapters::symbols::Symbol;
-use crate::domain::anchors;
-use crate::domain::entities::{AnchorIdentity, AnchorSource, Locator};
 use crate::embeddings::{pack_f32, provider_from_env};
 use crate::error::Error;
-use crate::storage::sqlite::TemporalEdge;
+use crate::domain::entities::DecisionSummary;
+use crate::storage::sqlite::{CommitRecord, NewSymbolChange};
 use crate::storage::SqliteStore;
-use uuid::Uuid;
 
-/// Anchor a decision's open claims to the commit that explicitly references its
-/// ADR, so `verify_claims` can cite the implementing commit as evidence
-/// (docs/DESIGN-claims-and-freshness.md). Commits are immutable, so these
-/// anchors never go stale; INSERT OR IGNORE keeps re-runs idempotent.
-async fn anchor_decision_claims_to_commit(
+/// Derive the git links between one commit or pull request and a set of current
+/// decisions. The one linking rule, run by the commit and PR lanes for what
+/// they ingest and by the ADR lane for what is already stored, so links follow
+/// decision versions instead of being lost when an ADR is edited.
+///
+/// - An explicit ADR reference in the text ("ADR-0042") links to that ADR's
+///   decisions at 0.95: the author said the change concerns the decision.
+/// - Otherwise a decision whose title shares two or more words of four or more
+///   letters with the text is linked at 0.6. That is lexical resemblance: a
+///   lead to follow.
+///
+/// Either way the link is a relationship. It is not evidence that a decision
+/// or its constraints hold, so it never touches claims.
+///
+/// Idempotent. Returns the number of links created.
+pub(crate) async fn link_git_source(
     store: &SqliteStore,
-    repo_id: Uuid,
-    decision_id: &str,
-    sha: &str,
-    message: &str,
+    from: &GitSource<'_>,
+    decisions: &[DecisionSummary],
     now: &str,
-    source_time: &str,
-) -> Result<(), Error> {
-    let Ok(decision_uuid) = Uuid::parse_str(decision_id) else {
-        return Ok(());
-    };
-    let identity = AnchorIdentity {
-        source_kind: AnchorSource::Commit,
-        source_uri: sha.to_string(),
-        subpath: String::new(),
-    };
-    for claim in store.claims_for_subject("decision", decision_uuid).await? {
-        store
-            .insert_evidence_anchor(&anchors::build_anchor(
-                repo_id,
-                claim.id,
-                identity.clone(),
-                Locator::Chars {
-                    start: 0,
-                    end: message.chars().count(),
-                },
-                message,
-                None,
-                None,
-                now,
-                Some(source_time.to_string()),
-            ))
-            .await?;
+) -> Result<usize, Error> {
+    let mut created = 0usize;
+    let adr_refs = extract_adr_refs(from.text);
+    if !adr_refs.is_empty() {
+        for decision in decisions
+            .iter()
+            .filter(|d| adr_refs.iter().any(|r| d.adr_id.eq_ignore_ascii_case(r)))
+        {
+            if store
+                .insert_decision_git_link(&decision.id, from.ref_type, from.ref_id, 0.95, now)
+                .await?
+            {
+                created += 1;
+            }
+        }
+        return Ok(created);
     }
-    Ok(())
+
+    let words = |text: &'_ str| -> std::collections::HashSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .map(str::to_string)
+            .collect()
+    };
+    let text_words = words(from.text);
+    for decision in decisions {
+        if text_words.intersection(&words(&decision.title)).count() >= 2
+            && store
+                .insert_decision_git_link(&decision.id, from.ref_type, from.ref_id, 0.6, now)
+                .await?
+        {
+            created += 1;
+        }
+    }
+    Ok(created)
 }
 
-/// Emit an `evidences` Commit → Decision temporal edge mirroring a
-/// `decision_git_links` row, so graph traversal can reach decisions through
-/// the commits that implement them. Idempotent across re-runs.
-async fn emit_evidences_edge(
-    store: &SqliteStore,
-    commit_id: &str,
-    decision_id: &str,
-    confidence: f64,
-    now: &str,
-) -> Result<bool, Error> {
-    let edge = TemporalEdge {
-        id: Uuid::new_v4(),
-        edge_type: "evidences".to_string(),
-        source_id: commit_id.to_string(),
-        source_type: "commit".to_string(),
-        target_id: decision_id.to_string(),
-        target_type: "decision".to_string(),
-        valid_from: now.to_string(),
-        valid_to: None,
-        ingested_at: now.to_string(),
-        confidence,
-        evidence_refs: vec![],
-    };
-    store.insert_temporal_edge_if_absent(&edge).await
+/// A stored commit or pull request, as the linking rule sees it.
+pub(crate) struct GitSource<'a> {
+    /// `commit` or `pr`.
+    pub ref_type: &'static str,
+    pub ref_id: &'a str,
+    pub text: &'a str,
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +156,7 @@ pub async fn run(
     })?;
 
     let repo = store.upsert_repository(repo_path_str, None).await?;
+    let _writer = store.lock_repository(repo.id).await?;
 
     // Collect commits in a blocking thread because git2 types are not Send.
     let branch = params.branch.clone();
@@ -189,34 +185,41 @@ pub async fn run(
     let mut symbols_removed = 0usize;
 
     for raw in &raw_commits {
-        let sha = &raw.sha;
-        let source_time = &raw.source_time;
-        let author = raw.author.as_deref();
         let message = raw.message.as_deref();
-        let files = &raw.files;
-
-        let inserted = store
-            .insert_commit(
-                repo.id,
-                sha,
-                author,
-                message,
-                source_time,
-                &now,
-            )
-            .await?;
-
-        if !inserted {
+        let mut symbol_changes = Vec::new();
+        for diff in &raw.symbol_diffs {
+            symbol_changes.extend(diff.added.iter().map(|s| NewSymbolChange {
+                file_path: &diff.file_path,
+                name: &s.name,
+                kind: &s.kind,
+                change: "added",
+            }));
+            symbol_changes.extend(diff.removed.iter().map(|(name, kind)| NewSymbolChange {
+                file_path: &diff.file_path,
+                name,
+                kind,
+                change: "removed",
+            }));
+        }
+        let added = symbol_changes.iter().filter(|c| c.change == "added").count();
+        let removed = symbol_changes.len() - added;
+        // The commit's symbol changes are observations of that commit, kept
+        // with it; the working-tree `symbols` table is the symbol lane's alone.
+        let record = CommitRecord {
+            sha: &raw.sha,
+            author: raw.author.as_deref(),
+            message,
+            source_time: &raw.source_time,
+            files: &raw.files,
+            symbol_changes,
+        };
+        let Some(commit_id) = store.record_commit(repo.id, &record, &now).await? else {
             commits_unchanged += 1;
             continue;
-        }
-        commits_ingested += 1;
-
-        // Fetch the commit UUID for linking
-        let commit_id = match store.find_commit_id_by_sha(repo.id, sha).await? {
-            Some(id) => id,
-            None => continue,
         };
+        commits_ingested += 1;
+        symbols_added += added;
+        symbols_removed += removed;
 
         let msg = message.unwrap_or("");
 
@@ -231,116 +234,12 @@ pub async fn run(
             }
         }
 
-        // Phase A: explicit ADR ID reference (confidence 0.95)
-        let adr_refs = extract_adr_refs(msg);
-        for adr_ref in &adr_refs {
-            if let Some(decision) = decisions
-                .iter()
-                .find(|d| d.adr_id.eq_ignore_ascii_case(adr_ref))
-            {
-                store
-                    .insert_decision_git_link(
-                        &decision.id,
-                        "commit",
-                        &commit_id,
-                        0.95,
-                        source_time,
-                        &now,
-                        "git_history",
-                    )
-                    .await?;
-                emit_evidences_edge(&store, &commit_id, &decision.id, 0.95, &now).await?;
-                anchor_decision_claims_to_commit(
-                    &store, repo.id, &decision.id, sha, msg, &now, source_time,
-                )
-                .await?;
-                links_created += 1;
-            }
-        }
-
-        // Phase B: keyword overlap (confidence 0.6) — only if no explicit ref matched
-        if adr_refs.is_empty() {
-            let msg_words: std::collections::HashSet<&str> = msg
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() >= 4)
-                .collect();
-
-            for decision in &decisions {
-                let title = &decision.title;
-                let title_words: std::collections::HashSet<&str> = title
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|w| w.len() >= 4)
-                    .collect();
-
-                let overlap = msg_words.intersection(&title_words).count();
-                if overlap >= 2 {
-                    store
-                        .insert_decision_git_link(
-                            &decision.id,
-                            "commit",
-                            &commit_id,
-                            0.6,
-                            source_time,
-                            &now,
-                            "git_history",
-                        )
-                        .await?;
-                    emit_evidences_edge(&store, &commit_id, &decision.id, 0.6, &now).await?;
-                    links_created += 1;
-                }
-            }
-        }
-
-        // Record changed files for this commit (commit_files table)
-        for fp in files {
-            let _ = store
-                .insert_commit_file(&commit_id, fp, &now)
-                .await;
-        }
-
-        // Store symbol-level history derived from tree-sitter blob diffs.
-        for diff in &raw.symbol_diffs {
-            let file_id = store
-                .upsert_file(repo.id, &diff.file_path, &now, source_time)
-                .await?;
-
-            for sym in &diff.added {
-                let decorators_json = if sym.decorators.is_empty() {
-                    None
-                } else {
-                    serde_json::to_string(&sym.decorators).ok()
-                };
-                store
-                    .insert_symbol(
-                        file_id,
-                        &sym.name,
-                        &sym.kind,
-                        sym.start_line as i64,
-                        sym.end_line as i64,
-                        &now,
-                        source_time,
-                        sym.signature.as_deref(),
-                        sym.return_type.as_deref(),
-                        sym.visibility.as_deref(),
-                        sym.is_async,
-                        sym.complexity,
-                        decorators_json.as_deref(),
-                    )
-                    .await?;
-                // Backdate any existing working-tree record whose valid_from is newer.
-                store
-                    .backdate_symbol_valid_from(file_id, &sym.name, &sym.kind, source_time)
-                    .await?;
-                symbols_added += 1;
-            }
-
-            for (name, kind) in &diff.removed {
-                store
-                    .close_symbol_by_name(file_id, name, kind, source_time)
-                    .await?;
-                symbols_removed += 1;
-            }
-        }
+        let source = GitSource {
+            ref_type: "commit",
+            ref_id: &commit_id,
+            text: msg,
+        };
+        links_created += link_git_source(store, &source, &decisions, &now).await?;
     }
 
     let warnings_total = warnings.len();
@@ -560,7 +459,7 @@ pub(crate) fn extract_adr_refs(text: &str) -> Vec<String> {
             break;
         }
         let rest = &upper[start..];
-        let rest = rest.trim_start_matches(|c: char| c == '-' || c == ' ');
+        let rest = rest.trim_start_matches(['-', ' ']);
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             let n: u32 = digits.parse().unwrap_or(0);
@@ -717,19 +616,18 @@ mod tests {
         assert_eq!(result.symbols_added, 2, "hello and world added");
         assert_eq!(result.symbols_removed, 1, "hello removed");
 
-        // The `hello` symbol span should have valid_to set (closed by c3).
         let repo_record = store.upsert_repository(
             repo_path.to_string_lossy().as_ref(),
             None,
         ).await?;
-        let spans = store.trace_symbol_spans(repo_record.id, "hello", "0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z").await?;
-        assert_eq!(spans.len(), 1, "one span for hello");
-        assert!(spans[0].valid_to.is_some(), "hello should be closed");
-
-        // `world` should still be open.
-        let world_spans = store.trace_symbol_spans(repo_record.id, "world", "0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z").await?;
-        assert_eq!(world_spans.len(), 1);
-        assert!(world_spans[0].valid_to.is_none(), "world should still be active");
+        let (from, to) = ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z");
+        // `hello` was added by c1 and removed by c3, at those commits' times.
+        let hello = store.symbol_changes(repo_record.id, "hello", from, to).await?;
+        let changes: Vec<&str> = hello.iter().map(|c| c.change.as_str()).collect();
+        assert_eq!(changes, ["added", "removed"]);
+        assert!(hello[0].source_time <= hello[1].source_time);
+        // History never touches the working-tree table.
+        assert!(store.symbols_named(repo_record.id, "world", None).await?.is_empty());
 
         Ok(())
     }
